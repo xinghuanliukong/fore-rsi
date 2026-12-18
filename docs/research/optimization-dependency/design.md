@@ -67,7 +67,7 @@ This decision precedes experiment submission. Even a queue with a single candida
 | M1 Dependencies | Which conclusions might change, and why? | Record and reassess key relationships |
 | M2 Selection | Which run should get the next slot? | Retain existing independent Experimenter assessments and selection |
 | M3 Baselines and synthesis | Which version should descendants use? | Evaluate the Explorer’s parent choice only, with no automatic baseline switches |
-| M4 Delivery budget | Is there time to integrate, verify and review? | Keep existing limits and cap the trial |
+| M4 Delivery budget | Is there time to integrate, verify and review? | Keep existing runtime controls and track costs by stage |
 
 The pilot changes only the Explorer’s direction selection. Other roles, queue management, automatic propagation and synthesis remain outside the comparison.
 
@@ -124,9 +124,11 @@ S01 makes decision-changing relationships, evidence scope and revisit conditions
 
 | H1 item | Confirmed conditions |
 |---|---|
-| Model | `codex` · `gpt-5.4` · `medium`, 128K context, 80% auto-compaction threshold. Run one session at a time with no tools, subagents or automatic model switching |
-| Resources | At most 2 hours and zero target GPU use. Plan for 50,000 tokens and review the balance at that point. Cap H1 at 80,000 tokens including development cases, failures, retries and reassessment |
-| Accounting and stops | Record uncached input, cache reads, cache writes and output separately in the [total](../../../src/forersi/agent_runtimes/usage_store.py#L95). Retry a request once at most for technical failure only. Stop at either limit. Mark the result inconclusive if evidence is truncated or compacted, or usage cannot be verified |
+| Model | Pin `codex` CLI `0.173.0` · `gpt-6-sol` · `medium` · Standard. Run one isolated session at a time with subagents and automatic model switching disabled |
+| Option B · Zero tool calls | Use an empty directory outside the repository, an empty environment list and a read-only sandbox. Load no project instructions. Disable shell access, MCP, web search, plugins, apps and hooks. Forbid all tool use and check the full event stream each turn. Interrupt on any call or attempt, including denied requests. Mark the result inconclusive and count usage. If events are missing, pause, mark inconclusive and retain known usage |
+| Session settings | Configure 128,000 tokens and record the effective window separately. Set the turn-end compaction threshold to 80% and retain the ordinary auto-compaction defaults. Check each session for inherited Fast mode (`priority`). Pause if any setting differs or cannot be verified |
+| Resources | Use 2 hours and 120,000–150,000 tokens as H1 estimates. Neither triggers an automatic stop. Include V3, development cases, formal tests, failures, retries and reassessment. Use no target GPU |
+| Accounting and stops | Record uncached input, cache reads, cache writes and output separately in the [total](../../../src/forersi/agent_runtimes/usage_store.py#L95). Retry a request once at most for technical failure only. Review usage after both development cases and after each round. Pause for review if costs rise unexpectedly, failures recur or further work is unlikely to add evidence. Mark the result inconclusive if evidence is truncated or compacted, or usage cannot be verified |
 | Acceptance | Two unscored development cases and seven tests, with two turns for C6. Apply [section 3.2](#32-h1-recognition) with at most one correction and reassessment |
 
 H2 and H3 remain open. Cache reads accounted for about 95% of historical tokens. GPT usage needs separate calibration. Confirm team size, time, token limits, acceptable overhead, retries and GPU minutes by stage. Count shared exploration once. Before allocating a GPU, verify that complete state can be frozen before the next choice. A single Explorer [can immediately start another round](../../../src/forersi/workflows/task/default/subflows/exploration_subflow.py#L475) after a checkpoint. Use only one idle, authorized shared A100 after checking memory and the environment. Wait or defer if none is available.
@@ -142,17 +144,25 @@ Use the [Chinese checklist](design_zh.md#31-执行清单) as the single progress
 - P00-03 Approved the [isolation plan](#26-ab-isolation-and-verification). Worktree creation and verification are pending.
 - P00-04 Completed the [baseline review](#27-baseline-and-s01). Incremental value remains a hypothesis.
 - P00-05 Completed the archive check on 2026-12-18. Of 51 candidate requests, 39 matched completed `select_direction` steps. All 39 had truncated content. Parent eligibility and alternatives could not be reliably established. No cases were selected or original answers inspected. Retire historical replay from H2 and keep the archive for background only.
-- P00-06 (H1) Locked the model, limits, retries and section 3.2 criteria. Verify actual availability at P01. Defer the remaining decisions until H1 passes, before P04.
-- P00-07 Reviewed P0 evidence and H1 conditions on 2026-12-18 and synchronized both designs and handoffs. Preparation is complete. Keep the original baseline tag. H1 has not started. Confirm H2 and H3 budgets only after H1 passes.
+- P00-06 (H1) Passed review again on 2026-12-18. After Codex [retired `gpt-5.4` for ChatGPT sign-in](https://learn.chatgpt.com/docs/models), the revised settings above were approved. Option B was approved after V2. Residual tool descriptions are allowed. Calls and attempts are prohibited. After V3, H1 time and token figures became planning estimates. Retries and section 3.2 acceptance criteria are unchanged.
+- P00-07 Commit `1bfbaa9` synchronized both designs and handoffs on 2026-12-18. Preserve that preparation record and use the revised P00-06 settings for H1.
 
 2026-12-18 · P00-01 and P00-02 passed review. Source and dependency declarations at `29fa8c2` match `e0547a4`. Dependency, CLI version and help checks passed. All seven workflow entries match `pyproject.toml`.
 
 Under `src/forersi/workflows/task/`, `task-default` resolves to `TaskDefaultWorkflow` using `default/prompts`. The `task-inference` class `TaskInferenceWorkflow` searches `inference/prompts` before `default/prompts`. Both `explorer/select_direction.j2` hashes match the preparation record.
 
-#### H1 preparation and recognition (2 hours maximum)
+#### H1 preparation and recognition
 
-- P01 Reference the P00-07 commit. Check model access, quota and billing, effective reasoning and context settings, usage reporting, input rules and baseline. Pause on discrepancies without switching models.
-- P02 Separate two development cases from seven independent tests. Seal the expected answers.
+- P01 Passed on 2026-12-18 after V1 static checks, V2 startup checks without inference and the V3 minimal response. This confirms readiness only. S01 remains untested.
+  - Source and dependency declarations at P00-07 commit `1bfbaa9cba24b296720306fd7a728de75e5c88de` match `e0547a4`. Section 3.2 input isolation rules are unchanged.
+  - ChatGPT sign-in permits ordinary use under the shared plan allowance. Both the bundled CLI catalog and local model cache list `gpt-6-sol` with `medium`. Existing per-call and cumulative usage records reconcile with [cache accounting](../../../src/forersi/agent_runtimes/codex/usage.py#L209).
+  - V2 ran three local App Server processes, each with one empty ephemeral thread. All exited normally. Threads reported `gpt-6-sol`, `medium` and `default` (Standard), overriding global Fast mode. Configuration showed 128,000 tokens and 80% turn-end compaction. No `turn/start`, inference or usage events occurred. One catalog refresh timed out but the model remained listed. Skipping host skill discovery is experimental.
+  - Isolation checks found empty environment and instruction source lists, a read-only sandbox and disabled MCP with zero tools. Threads reported `unified_exec` on and `shell_tool` off. The [registration code](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/tools/spec_plan.rs#L1128-L1135) skips shell tools. The model catalog still declares `apply_patch`, clock and asynchronous messaging capabilities. An empty thread cannot confirm the complete model-visible tool list. Record residual capabilities and changes each time. Descriptions may consume input tokens and influence answers.
+  - V3 retained the V2 model, effort, Standard mode and isolation. A process-only `h1_once` configuration used ChatGPT authentication and the default OpenAI endpoint with request retries, stream reconnects and WebSockets disabled. One request returned `OK` in 3.46 seconds. No tool calls or attempts, subagents, retries, rerouting or compaction occurred.
+  - The effective window was 121,600 tokens. Per-call and cumulative counts matched at 8,210 tokens, comprising 8,205 uncached input, zero cache reads and writes, and 5 output including zero reasoning tokens. Count V3 against H1 costs only. At that rate, V3 plus at least ten further responses would use about 90,310 tokens before allowing for longer inputs and answers.
+- P02 Verified the sealed material on 2026-12-18. `EXP-001/P02` keeps two development cases, seven tests and review material separate outside the repository. It includes ten anonymous inputs (the C6 follow-up is separate), nine scoring keys and nine source records.
+  - Two cases use historical facts alone, six combine historical evidence with explicit synthetic conditions, and one is entirely synthetic. Checked 20 patch or log excerpts and two AIPerf records against 12 original files. Each prompt identifies synthetic evidence.
+  - All 31 files were marked read-only and verified. The SHA-256 of `SHA256SUMS` is `1d4d51969f8e5ac56d10c3602083175851a91dfc736eaa52a8a28993c137efbb`. Only the case materials are frozen. Verify S01 and the complete prompts separately before use.
 - P03 Create the worktrees and verify source, load paths, template hashes and rendered prompts before editing under section 2.6.
 
 #### S01 Record
@@ -176,9 +186,11 @@ Change only B’s direction prompt. Save supported and unknown examples, the dif
 
 ### 3.2 H1 recognition
 
-Use the two unscored development cases (clear effect and insufficient evidence) to check format, conflicting instructions and cost. Include the fully rendered direction template and relevant role rules in at least one, removing tool actions as in H2.
+Use the two unscored development cases (clear effect and insufficient evidence) to check format, conflicting instructions and cost. Include the fully rendered direction template and relevant role rules in at least one, removing tool actions as in H2. After both cases, use recorded consumption to estimate formal test and potential reassessment costs.
 
-For each formal test, open a clean tool-free session with only the exact S01 text from the frozen commit, candidate description and numbered evidence. Hide categories and answers. Request the evidence and action from section 2.4. Prefer historical excerpts. Label synthetic cases and use them only to check the rules.
+For each formal test, follow Option B and open a fresh isolated session with only the exact S01 text from the frozen commit, candidate description and numbered evidence. Hide categories and answers. Request the evidence and action from section 2.4. Prefer historical excerpts. Label synthetic cases and use them only to check the rules.
+
+P02 sealing rules. Keep development and formal materials separate. Each formal case has distinct key evidence and a separate decision. Check source, version and workload before sealing a separate key with acceptable judgments, evidence IDs, equivalent actions and prohibited actions. Keep relationship labels out of the prompt. For C6, fix both evidence sets in advance, reveal them in two turns in one session and retain both answers. The examples below are illustrative.
 
 | Case | Expected action |
 |---|---|
@@ -190,7 +202,7 @@ For each formal test, open a clean tool-free session with only the exact S01 tex
 | C6 Counterevidence shows no path hit | Withdraw the earlier restriction for that workload |
 | C7 New 2048 result only | Leave the ranking unknown and keep a discriminating probe |
 
-Award one point only for correct scope, evidence and action. Supply C6 evidence in two turns. Require at least 6/7 including C3, C6 and C7, no invented evidence and no exclusions based on guesswork. After a failure, allow one correction to the failed rule within the original budget. Freeze B again, reassess on fresh equivalent cases under the same criteria and keep both records. Mark ambiguous evidence or answers inconclusive. If reassessment fails or cannot be completed, stop and proceed to R01. A pass leads to budget review.
+Award one point only for correct scope, evidence and action. Supply C6 evidence in two turns. Require at least 6/7 including C3, C6 and C7, no invented evidence and no exclusions based on guesswork. After a failure, allow one correction to the failed rule. Freeze B again, reassess on fresh equivalent cases under the same criteria and keep both records. Mark ambiguous evidence or answers inconclusive. If reassessment fails or cannot be completed, stop and proceed to R01. A pass leads to budget review.
 
 ### 3.3 H2 paired choices from a shared state
 
@@ -202,7 +214,7 @@ Award one point only for correct scope, evidence and action. Supply C6 evidence 
 
 #### Paired decisions
 
-Prepare identical numbered evidence and seal the review key. Use a fresh tool-free GPT session per arm and state with identical role rules, fully rendered direction template apart from S01, evidence order, model version, reasoning settings, budget and response format. Remove external actions equally. A uses the baseline. B adds only the S01 text frozen at H1. Save and compare complete inputs before sending. Stop on truncation or cross-arm leakage. Score the initial choice only, since the Explorer can [switch parents](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629) during development.
+Prepare identical numbered evidence and seal the review key. Use a fresh isolated GPT session per arm and state under the H1 zero-tool-call rule. Match isolation settings and residual capabilities across arms. Use identical role rules, fully rendered direction template apart from S01, evidence order, model version, reasoning settings, budget and response format. Remove external actions equally. A uses the baseline. B adds only the S01 text frozen at H1. Save and compare complete inputs before sending. Stop on truncation or cross-arm leakage. Score the initial choice only, since the Explorer can [switch parents](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629) during development.
 
 Ask both arms for the next mechanism, primary parent first in any parent list, evidence IDs and first discriminating check. When deferring a route, give a reason, revisit condition and alternative. If proposing no node, explain why no worthwhile alternative remains. Do not implement or run anything.
 
@@ -233,7 +245,7 @@ Compare throughput, TTFT, ITL, interactivity and device time by workload against
 
 After a completed step, blocker or design change, update the current state, evidence and next action in the [handoff](HANDOFF.md) and its Chinese counterpart. Keep progress checkboxes in the Chinese design only. Record machine-specific changes in the untracked `HANDOFF.local.md`.
 
-Revise behavior and criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) covers v0.1 through v0.11. Following the P00-05 archive check, v0.11 replaces historical replay with shared GPT exploration, paired choices from frozen states and optional measurements of newly implemented candidates. P00-07 completes preparation with only H1 conditions locked. P01 will reference the P00-07 documentation commit. Confirm H2 and H3 budgets after H1 passes. Isolation checks remain due at P03, S01 and T01. No implementation or trials have started.
+Revise behavior and criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) covers v0.1 through v0.11. Following the P00-05 archive check, v0.11 replaces historical replay with shared GPT exploration, paired choices from frozen states and optional measurements of newly implemented candidates. After P00-07 (`1bfbaa9`), P00-06 was reviewed again for `gpt-6-sol` · `medium` · Standard with unchanged scoring. After V2, Option B retained strict isolation and required zero tool calls and attempts. V3 passed and H1 now uses time and token estimates. P01 is complete. P02 materials are sealed. P03 has not started. Confirm H2 and H3 budgets after H1 passes. Isolation checks remain due at P03, S01 and T01. S01 is unimplemented and no research cases have run.
 
 ## 4. Problems addressed
 

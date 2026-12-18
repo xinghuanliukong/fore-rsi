@@ -9,14 +9,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 当前停在哪里
 
-更新于 2026-12-18。[v0.11 执行清单](design_zh.md#31-执行清单)中 P00-07 已完成，P0 准备记录已复核。仅锁定 H1 条件，尚未创建工作区或验证实际隔离。S01 未实现，H1–H3 均未执行，没有性能收益结论。
+更新于 2026-12-18。[v0.11 执行清单](design_zh.md#31-执行清单)已引用 P00-07 `1bfbaa9`。P00-06（H1）已确认方案 B。P01 已通过 V1–V3，P02 样本已封存并复核。P03 未开始，未创建工作区、实现 S01 或运行研究样本。
 
 | 接手信息 | 当前值 |
 |---|---|
 | 工作分支 | `research/optimization-dependency`，个人公开 Fork 为 `origin`，原项目为 `upstream` |
 | 本轮源码基线 | `dep-baseline-v0.2` → `e0547a4`。旧标签 `dep-baseline-v0.1` 仅供回溯 |
-| 下一步 | H1 尚未启动。P01 引用 P00-07 的文档提交，核实 GPT 权限、额度、计费、实际设置与用量记录 |
-| P00-06 已锁定 | [H1 条件](design_zh.md#3-执行计划)为 `codex` · `gpt-5.4` · `medium`，128K 上下文，80% 自动压缩。最多 2 小时，5 万 Token 时复核，累计不超过 8 万，无需目标 GPU。至少 6/7，C3、C6、C7 必过，无编造或推测性淘汰 |
+| P01 通过 | V1 核对账户、用量和基线，V2 三个空白线程确认配置。V3 一次请求，3.46 秒返回 `OK`，有效窗口 121,600，输入 8,205、输出 5，合计 8,210 Token。无工具调用或尝试、重试、换模或压缩。计入 H1 开销，不计入样本 |
+| 方案 B | 严格隔离，零工具调用。V2 环境及指令来源为空，MCP 已停用。残留补丁、时钟等能力的描述可能占用 Token 并影响作答。逐轮检查事件，任何调用或尝试立即中止，记未决并保留消耗 |
+| P02 已封存 | 仓库外 `EXP-001/P02` 分存 2 个调试例、7 个正式例和评审材料。核对[清单摘要](design_zh.md#31-执行清单)后仅取当例正文。C6 续轮单独保留，禁止提前给出。实现与作答会话均不得读取答案 |
+| 下一步 | 待启动 [P03](design_zh.md#26-ab-隔离与验收)，核对两组修改前的源码、模板和渲染。P02 的封存摘要不代替最终提示词摘要 |
+| P00-06 已锁定 | [H1 条件](design_zh.md#3-执行计划)为 `codex` CLI `0.173.0` · `gpt-6-sol` · `medium` · Standard，配置 128,000 Token，回合结束压缩阈值 80%。2 小时和 12–15 万 Token 仅作参考，两个调试例结束后及每轮评审后复核消耗，目标 GPU 用量为 0。至少 6/7，C3、C6、C7 必过，无编造或推测性淘汰 |
 | P00-06 未决 | H1 通过后再确认 H2、H3 团队、预算、完整状态冻结及性能波动依据。共享 A100 的显存、环境与实时空闲情况尚未核实。 |
 | P00-05 | 39 条能对齐已完成初选的请求均截断，父节点资格和可选动作难以核实。未定样、未看原回答。取消 H2 历史回放，旧归档仅供参考 |
 | 准备与隔离 | 安装、CLI 和工作流入口已核对。[隔离方案](design_zh.md#26-ab-隔离与验收)已确认，共用依赖、分工作区和进程，P03 核对来源，S01 和 T01 做 A → B → A 检查 |
@@ -35,7 +38,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 首轮关注 Explorer 在写代码前的决策。A 使用固定基线，B 只在 [select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) 的 `direction_strategy` 中增加 S01。两组继承相同的 [task-default 模板](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2)。主父节点是 `parent_exploration_ids[0]`。原版已有去重、父节点选择和候选评估能力，需验证新增关系信息带来的额外价值。
 
 - H1 离线检查关系识别和纠错。通过并确认后续条件后，GPT 用原版 ForeRSI 在单卡上共同探索一次，测量基线和少量候选。先确认能完整保存输入，冻结合格状态后才开始 A/B 作答。共同探索的成本只计一次。
-- H2 对同一状态分别开无工具会话，盲评方向、主父节点和动作。只评初选，开发中可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629)。无合格状态、证据不足或没有净优势时停止，错误关系导致误淘汰时立即暂停。
+- H2 对同一状态分别开独立会话，沿用零工具调用规则，两组隔离配置及残留能力一致。盲评方向、主父节点和动作。只评初选，开发中可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629)。无合格状态、证据不足或没有净优势时停止，错误关系导致误淘汰时立即暂停。
 - H3 仅在[继续条件](design_zh.md#33-h2-从共同实验状态比较初选)满足时，取首个合格的同父方向分歧，等额开发、审核并串行测量一对候选。局部结果不能证明整轮收益。S02–S04 暂缓。
 
 ## 交接如何保持同步
