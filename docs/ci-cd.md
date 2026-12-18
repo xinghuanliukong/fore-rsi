@@ -25,7 +25,7 @@ uv run --no-sync python scripts/verify_e2e.py
 
 Before importing `forersi`, the script re-executes inside a short-path disposable OS sandbox (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, plus a hermetic `PATH` restricted to the test Python environment, `git`, and OS system directories) so host sessions, locks, SQLite indices, and ambient developer CLIs never leak into verification, then runs one complete lifecycle:
 
-1. CLI and package provenance: Verify `forersi --version` (plus `fore-rsi` and `frsi` aliases), piped `--help` UTF-8 output, argument validation exit status (`2`), `DefaultWorkflow` resolution, and all registered `AGENT_ENTRY_POINTS` adapters.
+1. CLI and package provenance: Verify `forersi --version` (plus `fore-rsi` and `frsi` aliases), piped `--help` UTF-8 output, argument validation exit status (`2`), AST-discovered built-in workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`, `RsiDefaultWorkflow`, `ForersiMaintainWorkflow`, `SidecarCheckerWorkflow`, `SidecarWatchdogWorkflow`, `SidecarKnowledgeWorkflow`), and all registered `AGENT_ENTRY_POINTS` adapters.
 2. Terminal workspace startup: Start a detached `forersi-terminal` server via `TuiRunner`, bind `sessions.sqlite3`, and mount the `Work progress` pane.
 3. Workflow runtime, MCP bridge, store rollback, and reporting: Run a deterministic `BaseWorkflow` through `WorkflowRunner`, publish an `@register_agent_tool` server on `ToolMcpHost`, and call it through the bundled `libexec/forersi/tool_stdio.py` subprocess—asserting that invalid evidence returns an MCP error without mutating `ExplorationPool`, valid `ExperimentReport` metrics and `WatchdogReports` commit cleanly, `write_task_report` emits `report.md` and PNG charts, and `WorkProgressApp` renders the resulting exploration graph headlessly.
 4. Session teardown: Run `forersi list`, `forersi stop`, and `forersi delete`, verifying that the terminal daemon, session output directory, stale cached-repo git worktrees, and `sessions.sqlite3` binding are removed while shared reusable assets in `--cache-dir` remain intact.
@@ -37,8 +37,8 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 ```text
 pull_request / push (main)
   |
-  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
-  --> [skipped when only Markdown docs or tasks/*.md changed]
+  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff, 3-OS ty check, craft_audit --strict; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
+  --> [skipped when only Markdown docs, tasks/*.md, or site/ changed]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
@@ -83,3 +83,7 @@ git push origin vX.Y.Z
 ```
 
 `release.yaml` verifies that `vX.Y.Z` matches `pyproject.toml` and points to a commit on `main`, builds and verifies every artifact in clean rooms, and publishes to PyPI via keyless OIDC Trusted Publishing alongside the GitHub Release.
+
+## Project Homepage and Documentation Site (`pages.yaml`)
+
+[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) runs [scripts/build_site.py](../scripts/build_site.py) (`uv run --isolated --no-project --with markdown python scripts/build_site.py --out _site`) to assemble [site/](../site/) and render all paired English and Chinese Markdown guides and task templates into `_site/docs/`, then publishes `_site/` to GitHub Pages on `main` pushes or `workflow_dispatch`.

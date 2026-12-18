@@ -5,6 +5,7 @@
 
 import json
 import sys
+from contextlib import suppress
 from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -12,6 +13,12 @@ from zipfile import BadZipFile, ZipFile
 
 import forersi
 from forersi.utils.terminal import run_terminal
+
+__all__ = [
+    "archive_matches_sources",
+    "prepare_progress_runtime",
+    "write_archive_stamp",
+]
 
 
 async def prepare_progress_runtime(
@@ -56,7 +63,12 @@ async def prepare_progress_runtime(
     origin = distribution("forersi").read_text("direct_url.json")
     editable = bool(origin and json.loads(origin).get("dir_info", {}).get("editable"))
     if not editable and running and target.is_file():
-        return target
+        pkg_mtime_ns = installed_ui_package_mtime_ns()
+        try:
+            if target.stat().st_mtime_ns >= pkg_mtime_ns:
+                return target
+        except OSError:
+            pass
 
     sources: list[tuple[Path, str]] = []
     editable_roots: tuple[str, ...] = ()
@@ -64,9 +76,7 @@ async def prepare_progress_runtime(
     if editable:
         package = Path(forersi.__file__).resolve().parent
         editable_roots = tuple(
-            entry
-            for entry in sys.path
-            if entry and Path(entry).resolve() == package.parent
+            entry for entry in sys.path if entry and Path(entry).resolve() == package.parent
         )
         for source in package.rglob("*.py"):
             mtime_ns = source.stat().st_mtime_ns
@@ -89,23 +99,42 @@ async def prepare_progress_runtime(
             f"sys.path[:] = [entry for entry in sys.path if entry not in {editable_roots!r}]\n"
         )
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with NamedTemporaryFile(dir=target.parent, delete_on_close=False) as staged:
-        with ZipFile(staged, "w") as archive:
-            for source, arcname in sources:
-                archive.write(source, arcname)
-            archive.writestr(
-                "__main__.py",
-                bootstrap
-                + (
-                    "from forersi.ui.tui.work_progress.work_progress_runner import run_embedded_page\n"
-                    "run_embedded_page()\n"
-                ),
-            )
-        staged.close()
-        Path(staged.name).replace(target)
+    staged_path: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, delete=False) as staged:
+            staged_path = Path(staged.name)
+            with ZipFile(staged, "w") as archive:
+                for source, arcname in sources:
+                    archive.write(source, arcname)
+                archive.writestr(
+                    "__main__.py",
+                    bootstrap
+                    + (
+                        "from forersi.ui.tui.work_progress.work_progress_runner import run_embedded_page\n"
+                        "run_embedded_page()\n"
+                    ),
+                )
+        staged_path.replace(target)
+    finally:
+        if staged_path is not None:
+            with suppress(OSError):
+                staged_path.unlink(missing_ok=True)
     if editable:
         write_archive_stamp(stamp_path, target, len(sources), max_source_mtime_ns)
     return target
+
+
+def installed_ui_package_mtime_ns() -> int:
+    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py`."""
+    pkg_init = Path(forersi.__file__).resolve()
+    ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
+    latest = 0
+    for candidate in (pkg_init, *(ui_dir.rglob("*.py") if ui_dir.is_dir() else ())):
+        try:
+            latest = max(latest, candidate.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return latest
 
 
 def archive_matches_sources(
@@ -157,7 +186,7 @@ def write_archive_stamp(
     max_source_mtime_ns: int,
 ) -> None:
     """Record `(archive_mtime_ns, source_count, max_source_mtime_ns)` so repeat opens skip `ZipFile` scans."""
-    try:
+    with suppress(OSError):
         stamp_path.write_text(
             json.dumps(
                 {
@@ -169,5 +198,3 @@ def write_archive_stamp(
             ),
             encoding="utf-8",
         )
-    except OSError:
-        pass

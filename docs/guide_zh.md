@@ -1,8 +1,22 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI 用户指南
 
 [English](guide.md) | 简体中文
 
-本指南介绍如何编写任务说明、配置各 Agent 后端、在运行中通过 Coordinator 调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+本指南介绍如何选择任务工作流与 RSI 工作流、编写任务说明、配置各 Agent 后端、在运行中调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+
+## 选择工作流：任务工作流与 RSI 工作流
+
+启动会话前，通过 `--workflow` 选择匹配目标的工作流类别（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
+
+- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及伴随 `Checker`、`Watchdog` 子工作流协同在目标代码库上并行探索与实验验证。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
+- RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
+- 仓库维护工作流（整理重构仓库与四遍 PR 审查）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过全套本地门禁与四遍完整模块盲审。
+- 伴随子工作流（独立审查、巡检与知识编纂）：`sidecar-checker` 与 `sidecar-watchdog` 在任务工作流内自动挂载，也可配合 `--reference <session>` 独立运行；`--workflow sidecar-knowledge` 用于离线编纂或合流正式 `knowledge_base/`。
 
 ## 编写任务说明
 
@@ -32,7 +46,7 @@
 
 ## Agent 团队
 
-2 个 Explorer、1 个 Checker、1 个 Experimenter，并配置 1 个 Watchdog 每 20 分钟巡检一次进展。
+2 个 Explorer、1 个 Checker、1 个 Experimenter 与 1 个 Watchdog。
 
 ## 实验资源
 
@@ -90,13 +104,13 @@ ForeRSI 默认按 500K token 为各成员配置上下文窗口（可通过 `agen
 
 ### 修改目标与约束
 
-优化指标、可改范围或评测口径需要调整时，直接告诉 Coordinator。新要求会实时传达给正在工作的成员；已在跑的实验不会被强行打断重跑，只有当资源授权收窄波及在途作业时，Experimenter 才会停掉受影响的任务并汇报清理结果。
+优化指标、可改范围或评测规则需要调整时，直接告诉 Coordinator。新要求会实时传达给正在工作的成员；已在跑的实验不会被强行打断重跑，只有当资源授权收窄波及在途作业时，Experimenter 才会停掉受影响的任务并汇报清理结果。
 
 ### 调整团队规模、混搭模型与设置巡检周期
 
 你可以随时让 Coordinator 增减各角色并发数、为不同角色或不同槽位指定后端、模型、推理强度和子代理上限（`max_subagents`，默认 `5`，设为 `0` 即禁用），或修改 Watchdog 巡检周期。例如：
 
-> 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，让 Watchdog 每 20 分钟巡检一次。
+> 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，并启用 1 个 Watchdog 每小时巡检一次。
 
 Coordinator 会根据任务复杂度、本机可用后端与跨厂商交叉审查需要排定各角色配置（排在首位的 `Explorer` 模型负责建立 `#0` 与 `target_profile.md`）。运行过程中，Watchdog 也会结合各模型的实际产出效率动态建议或调整配额。四个后端的后台回合均以无头模式运行，点击侧栏窗格时再原地切为交互界面。在 `max_subagents` 限额内，每个成员既可按子任务轻重使用自带子代理，也可调用带 `timeout_seconds` 超时保护的 `delegate_subagent` 跨后端委派独立子任务。
 
@@ -126,7 +140,7 @@ Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Expl
 - Token 预算（`token_budget`）：例如「总模型用量上限设为 5000 万 Token」。按全队去重后的累计输入加输出 Token 封顶，适合包月订阅、内网自建端点或未配置单价的模型。
 - 金额预算（`cost_budget`）：例如「模型总开销控制在 $50 以内」。按未缓存输入、缓存读写、输出和长上下文阶梯价实时累计美元成本；启用该项时所有在岗模型都需有单价配置（内置或写在 `pricing.toml` 中），否则 `submit_task` 会提示补充单价或改用 `token_budget`。
 - 动态调整与续跑：中途修订任务不会清零已消耗额度。运行中可随时调高、调低（需高于已消耗值）或取消预算；因预算到点停机后，执行 `forersi resume` 并在 Coordinator 中调高上限即可从原断点继续跑。
-- 指标停止条件（`stop_conditions`）：例如「当某个方案通过 GSM8K 质量检查且 C16 输出吞吐较基线 #0 提升 15% 时结束任务」。须经 Checker 核实实测证据后才会触发全队收尾。
+- 指标停止条件（`stop_conditions`）：例如「当某个方案通过 GSM8K 质量检查且 C16 输出吞吐较基线 #0 提升 15% 时结束任务」。须经 Checker 核实实验证据后才会触发全队收尾。
 
 ### 暂停、终止与异常自动恢复
 
@@ -141,12 +155,12 @@ Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Expl
 
 ```bash
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测口径是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 自动还原提交，免去重测 `#0`），同时按需迁入互补前沿节点、共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
+ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测规则是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 自动还原提交，免去重测 `#0`），同时按需迁入互补前沿节点、共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
 
 ### 监督、改进并复用工作流目录
 
@@ -157,17 +171,17 @@ ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`k
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/rsi-workflows/rsi-inference_zh.md
+  --task tasks/rsi-default/rsi-inference_zh.md
 
 # 将验证成熟的候选工作流目录直接用于新任务
 forersi --session sglang-next \
   --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
-- 统一架构演进与独立终审：`Supervisor` 保持连续上下文，统一负责查阅内层原始对话与实验产物、在 `workspaces/<id>-<name>/` 中编写或重构候选工作流、调用 `save_workflow_candidate` 完成 `<3s` `forersi.preflight_workflow_directory` 预检与 `explorations/<id>-<name>/archive/rev-<k>/` 自动备份，并通过原生 Bash 命令与运行时控制文件启动和切换内层任务会话；`Checker` 按需在全新上下文中唤醒，在候选工作流晋级 `mature`（`promote_candidate`）或会话结束（`finish`）前独立核验完整源码与内层实测结果。
+- 统一架构演进与独立终审：`Supervisor` 保持连续上下文，统一负责查阅内层原始对话与实验产物、在 `workspaces/<id>-<name>/` 中直接编写与验证候选工作流，并通过原生命令和运行时控制文件启动和切换内层任务会话；`Checker` 按需在全新上下文中唤醒，在候选工作流晋级 `mature`（`promote_candidate`）或会话结束（`finish`）前独立核验完整源码与内层实验结果。
 - 目录直载与平滑切换：任何包含 `workflow.py`（及可选 `agents/`、`subflows/`、`prompts/`、`knowledge_base/`）的目录都能直接传给 `--workflow <dir>` 运行，无需额外包装清单。候选工作流可写入 `runtime/.workflow-switch` 在线热切换（旧工作流自动备份至 `runtime/workflow_archive/`，在途节点按原快照收尾，报错自动回退），也可通过 `forersi resume --detach --workflow <dir>` 重载完整工作流类，或基于 `--reference` 最强节点新开干净会话。
 
 ### 由外部人工执行实验
@@ -211,20 +225,21 @@ forersi --session sglang-next \
 
 ### 终端工作区与工作进展页
 
-点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
+点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面（查看远程服务器会话时可在本机执行 `forersi --ssh user@host --session NAME` 增量拉取数据并在本地渲染）；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
 
-侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`巡检池`、`探索池`、`审查池`、`实验池`，RSI 工作流分为 `全局`、`监督池`、`设计池`）。后台和待命窗格只在首次点击查看时按需唤醒交互 CLI，大规模并发或查看历史会话时保持轻量。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
+侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
 
 `工作进展` 页面分为上下两栏：
 
-- 顶栏状态与成本摘要：左侧显示活跃配额（如 `3/4`）、受阻提示，以及可点击过滤显隐的状态圆点（`● 探索中`、`● 实验中`、`○ 未采纳`）；右侧常驻成本与 Token 徽标（如 `$1.52 · 567K Token (55% 缓存)`，设了预算时一并显示上限），点击可直达 `成本与用量`。
-- 上半区视图（`探索图` 与 `Agent 团队`）：
-  - `探索图` 从左到右展示基线 `#0` 与各代派生节点，用虚线桥（`┄ #ID ┄`）、多父汇流线（`├►`）和选中高亮呈现继承与合并关系，下方排列历次 `巡查报告` 链；在 RSI 工作流会话中，每个节点卡片还会直接标明关联的下辖任务会话。分隔栏上的 `−` / `+` 支持 50%–150% 缩放，画布支持触控板/滚轮二维滚动与鼠标拖拽平移。
-  - `Agent 团队` 实时展示各角色池成员的运行步骤、关联 `#ID` 节点与在跑子代理数（`子代理 K/M`），在 `#0` 建立前的初始化阶段默认打开。
+- 顶栏视图切换、状态过滤与成本摘要：顶部切换 `探索图` 与 `Agent 团队`（在支持 Kitty 图形协议的终端中自动增加 `进展曲线`），下方左侧显示活跃配额（如 `3/4`）、受阻提示及可点击过滤显隐的状态圆点（`● 探索中`、`● 实验中`、`○ 未采纳`）；右侧常驻成本与 Token 徽标（如 `$1.52 · 567K Token (55% 缓存)`，设了预算时一并显示上限），点击可直达 `成本与用量`。
+- 上半区视图（`探索图`、`Agent 团队` 与按终端能力启用的 `进展曲线`）：
+  - `探索图` 从左到右展示基线 `#0` 与各代派生节点（右上角标注作者与模型），用虚线桥（`┄ #ID ┄`）、多父汇流线（`├►`）和选中高亮呈现继承与合并关系，下方按图宽折行排列 `巡查报告` 链；在 RSI 工作流会话中，每个节点卡片还会直接标明关联的下辖任务会话。分隔栏上的 `−` / `+` 支持 50%–150% 缩放，画布支持触控板/滚轮二维滚动与鼠标拖拽平移。
+  - `Agent 团队` 展示各角色池成员的运行步骤、关联 `#ID` 节点与在跑子代理数（`子代理 K/M`），在 `#0` 建立前的初始化阶段默认打开。
+  - `进展曲线` 仅在支持 Kitty 图形协议的终端中显示，以全宽单图形式内嵌高清 PNG，支持在 `里程碑演进` 与 `探索轨迹` 间切换，并提供 `时间`、`步次`、`费用`、`轮次`、`Token`、`算力` 六种横轴；不支持内嵌 PNG 的终端不显示该栏，可直接在下半区 `概览` 的实验对比表选择 `里程碑图` 或 `轨迹图` 后点击任意指标列头打开对应高清 PNG 文件。
   - 支持点击或方向键选卡片，点击分隔栏箭头收起下半区，拖动分隔栏调整上下高度。
 - 下半区详情标签：
-  - 左侧固定四个会话级标签：`概览`（优化目标、按工况分组的全分支实测对比表与探索进展列表）、`成本与用量`（总开销、缓存命中率、预算进度，以及按角色/模型/节点拆分表和成员明细）、`消息空间`（展开浏览 `<session>/shared/` 下的共享文档与脚本）和 `任务知识库`（展开浏览 `<session>/knowledge_base/` 下的知识条目）。
-  - 选中节点后右侧出现 `节点方案` 与 `实验数据`（顶部列出负责成员、父节点、耗时、单节点成本，以及 RSI 工作流节点下辖的全部 `任务会话`，下方展示方案正文与可折叠的工程记录、实验需求和执行命令）；选中巡查卡片则打开 `巡查报告`。在下半区鼠标拖选任意文字即可自动复制到系统剪贴板。
+  - 左侧固定四个会话级标签：`概览`（可折叠的优化目标、下辖子工作流列表、带 `里程碑图` / `轨迹图` 切换与可点击指标列头的按工况实验对比表，以及探索进展与未采纳分组）、`成本与用量`（总开销、缓存命中率、预算进度，以及均可折叠的 `按角色查看`、`按模型查看`、`按节点查看`、`按成员查看` 表格）、`消息空间`（可按作用域分组折叠并逐条展开 `<session>/shared/` 下的共享文档与脚本）和 `任务知识库`（可按领域知识、元知识与类别分组折叠并展开 `<session>/knowledge_base/` 下的条目）。
+  - 选中节点后右侧出现 `节点方案` 与 `实验数据`（顶部列出负责成员、父节点、耗时与单节点成本，下方提供可折叠的 `子工作流` 列表以点击原地下钻查看该节点调用的子工作流并按 `Esc` 返回，同时方案结论、方案说明、推进记录、测量指标、父节点对照、实验记录、实验需求和执行命令均支持折叠）；选中巡查卡片则打开支持按小节折叠的 `巡查报告`。在下半区任意文字（含可点击标题与表格行）上按住鼠标拖动选区即可自动复制到系统剪贴板，不会误触折叠或跳转。
 
 ### 处理受阻项与清理确认
 
@@ -238,8 +253,8 @@ forersi --session sglang-next \
 工作流运行期间会在 `<output-dir>/<session>/report.md` 实时生成汇总报告，并在 `<output-dir>/<session>/report_assets/` 输出趋势图表：
 
 - 全局摘要与成本拆解：包含任务目标、结束原因、最新巡查报告链接、并排对比初始基线 `#0` 与当前最好节点的 `核心指标进展` 表、活跃运行时长与实验设备耗时、去重 Token 与美元成本（按角色、模型、节点拆分）、各节点耗时总表（直链 `progress.md` 与 `record.md`），以及 `<session>/knowledge_base/` 知识条目索引。
-- 相对 `#0` 的实测对比：`实测对比` 按评测工况（`condition`）分组制表，把实测值与相对 `#0` 的涨跌百分比合在同一格（如 `1250 (+25%)`）。涨跌仅在相同工况、指标、单位与方向下对比 `valid` 实测值与 `#0` 基线；正数始终代表改善（`↑` 越高越好，`↓` 越低越好），局部快筛（`reference`）保留在各节点自己的记录文件中。
-- 里程碑图与搜索历史图：每个指标小节附带按突破顺序绘制的采纳里程碑图（标注单节点耗时与达成时刻）和按活跃运行时间绘制的全量搜索历史图，展开折叠区还可切换时间轴与步数轴视图。
+- 相对 `#0` 的实验对比：`实验对比` 按评测工况（`condition`）分组制表，把测量值与相对 `#0` 的涨跌百分比合在同一格（如 `1250 (+25%)`）。涨跌仅在相同工况、指标、单位与方向下对比 `valid` 实验值与 `#0` 基线；正数始终代表改善（`↑` 越高越好，`↓` 越低越好），局部快筛（`reference`）保留在各节点自己的记录文件中。
+- 里程碑图与搜索历史图：每个指标小节附带按突破顺序绘制的采纳里程碑图（标注关键跃升分数与方法简写）和按活跃运行时间绘制的搜索轨迹图（若任务声明了外部参考基准 `reference_benchmarks`，还会一并绘制水平对比参考线），展开折叠区还可切换时间轴与步数轴视图。
 
 ### 模型定价与自定义单价
 

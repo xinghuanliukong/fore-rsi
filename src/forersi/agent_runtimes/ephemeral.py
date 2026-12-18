@@ -6,6 +6,7 @@
 import asyncio
 import os
 import signal
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
@@ -68,9 +69,7 @@ async def run_headless_cli(
             cwd=cwd,
             env=env,
             stdin_mode=(
-                asyncio.subprocess.PIPE
-                if stdin_text is not None
-                else asyncio.subprocess.DEVNULL
+                asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL
             ),
             stdout_mode=asyncio.subprocess.PIPE,
             stderr_mode=asyncio.subprocess.PIPE,
@@ -82,6 +81,7 @@ async def run_headless_cli(
         err_task = asyncio.create_task(process.stderr.read())
         timed_out = False
         try:
+
             async def feed_and_wait() -> None:
                 if stdin_text is not None and process.stdin is not None:
                     with suppress(BrokenPipeError, ConnectionResetError):
@@ -174,7 +174,8 @@ async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:
 
 
 async def terminate_ephemeral_tree(
-    process: asyncio.subprocess.Process, job: "WindowsProcessJob | None",
+    process: asyncio.subprocess.Process,
+    job: "WindowsProcessJob | None",
 ) -> None:
     """Release the headless invocation's Windows job or POSIX process group before draining output."""
     if job is not None:
@@ -191,8 +192,9 @@ async def terminate_ephemeral_tree(
     if process.returncode is None:
         with suppress(ProcessLookupError, OSError):
             process.kill()
-    with suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(process.pid, signal.SIGKILL)
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(process.pid, signal.SIGKILL)
     for child in children:
         with suppress(psutil.Error, OSError):
             child.kill()

@@ -30,7 +30,6 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
     resolve_claude_launch_context,
@@ -62,6 +61,11 @@ from forersi.agent_runtimes.tool_mcp import (
 from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
+
+__all__ = [
+    "ClaudeCodeAgentRuntime",
+    "parse_claude_ephemeral_json",
+]
 
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
@@ -233,9 +237,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         unattended turns), attaches the `turn_events` plugin, and passes role instructions via
         `FORERSI_ROLE_FILE`.
         """
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
@@ -270,7 +276,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--name",
             self.session_display_name,
             "--plugin-dir",
-            str(stage_runtime_asset(Path(__file__).resolve().with_name("turn_events"), "claude_code")),
+            str(
+                stage_runtime_asset(
+                    Path(__file__).resolve().with_name("turn_events"), "claude_code"
+                )
+            ),
         ]
         if selected_model is not None:
             options.extend(["--model", selected_model])
@@ -287,13 +297,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
-        self.profile_environment = {}
-        _, self.conversation_id = prepare_claude_session(
-            self.get_agent_file_path(""), profile
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
         )
+        self.profile_environment = {}
+        _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
         if system_prompt is not None:
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
@@ -310,9 +320,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
         """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
@@ -463,7 +475,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 else f"Claude Code headless turn exited with status {rc}"
                             )
                     self.changed.notify_all()
-        except Exception as error:  # noqa: BLE001 -- surface startup/IO errors to `wait_for_settle`.
+        except Exception as error:
             async with self.changed:
                 if not self.closed and self.failure is None:
                     self.failure = str(error) or type(error).__name__
@@ -658,72 +670,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 await self.suspend_to_dormant_pane()
             return had_session
 
-    async def stash_conversation(self, scope: str) -> bool:
-        """Park `.session` at `.scope-<scope>.session` while recording `.history-sessions`."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            session_file = self.get_agent_file_path(".session")
-            scope_file = self.get_agent_file_path(f".scope-{safe}.session")
-            stashed = False
-            if session_file.is_file():
-                with suppress(OSError, ValueError):
-                    raw = session_file.read_text(encoding="utf-8")
-                    parsed = json.loads(raw)
-                    if isinstance(parsed, dict) and parsed.get("id"):
-                        self.record_session_history(parsed)
-                        write_private_text(scope_file, raw if raw.endswith("\n") else raw + "\n")
-                        stashed = True
-                session_file.unlink(missing_ok=True)
-            self.conversation_id = None
-            if self.workspace_id is not None and (stashed or not self.dormant):
-                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-                await self.suspend_to_dormant_pane()
-            return stashed
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Restore `.scope-<scope>.session` into `.session` so Claude resumes `--resume <uuid>`."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            scope_file = self.get_agent_file_path(f".scope-{safe}.session")
-            if not scope_file.is_file():
-                return False
-            try:
-                raw = scope_file.read_text(encoding="utf-8")
-                parsed = json.loads(raw)
-            except (OSError, ValueError):
-                scope_file.unlink(missing_ok=True)
-                return False
-            session_uuid = parsed.get("id") if isinstance(parsed, dict) else None
-            if not (isinstance(session_uuid, str) and session_uuid.strip()):
-                scope_file.unlink(missing_ok=True)
-                return False
-            await self.prepare_for_conversation_reset()
-            session_file = self.get_agent_file_path(".session")
-            if session_file.is_file():
-                with suppress(OSError, ValueError):
-                    current = json.loads(session_file.read_text(encoding="utf-8"))
-                    if isinstance(current, dict) and current.get("id"):
-                        self.record_session_history(current)
-            write_private_text(session_file, raw if raw.endswith("\n") else raw + "\n")
-            scope_file.unlink(missing_ok=True)
-            self.conversation_id = session_uuid.strip()
-            if self.workspace_id is not None:
-                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-                await self.suspend_to_dormant_pane()
-            return True
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Ensure `.scope-<scope>.session` is archived in `.history-sessions` and remove the handle."""
-        safe = sanitize_conversation_scope(scope)
-        scope_file = self.get_agent_file_path(f".scope-{safe}.session")
-        if scope_file.is_file():
-            with suppress(OSError, ValueError):
-                parsed = json.loads(scope_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and parsed.get("id"):
-                    self.record_session_history(parsed)
-                scope_file.unlink(missing_ok=True)
-
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if subagent or tool flags changed."""
         instructions = self.get_agent_file_path(".instructions.md")
@@ -788,9 +734,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 (self.steers if mode == "steer" else self.queue).append(message)
                 if self.headless_runner_task is None or self.headless_runner_task.done():
                     self.awaiting_start = True
-                    self.awaiting_start_deadline = (
-                        time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                    )
+                    self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                     self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
                 self.changed.notify_all()
                 return
@@ -889,11 +833,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Claude member owns an active, stashed, or historical session binding."""
         base = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
-        if base.with_suffix(".session").is_file() or base.with_suffix(".history-sessions").is_file():
+        if (
+            base.with_suffix(".session").is_file()
+            or base.with_suffix(".history-sessions").is_file()
+        ):
             return True
         parent = base.parent
         return parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.session"))
@@ -953,7 +903,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         for record in claude_directory.glob("member-*.session"):
             parsed_member = decode_member_entry(record.name)
             anchor = (
-                claude_directory / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
+                claude_directory
+                / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
                 if parsed_member is not None
                 else record
             )
@@ -977,19 +928,127 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if "transcript_link" in binding:
                 from uuid import UUID
 
-                link_path = Path(binding["transcript_link"])
-                remove_project_link(
-                    link_path,
-                    project_directory / f"{conversation}.jsonl",
-                )
+                link_path = Path(str(binding["transcript_link"]))
+                expected_target = project_directory / f"{conversation}.jsonl"
+                owned_link = False
+                with suppress(OSError):
+                    owned_link = (
+                        link_path.is_symlink() and link_path.resolve() == expected_target.resolve()
+                    )
+                remove_project_link(link_path, expected_target)
                 try:
                     valid_uuid = str(UUID(conversation))
                 except ValueError:
                     valid_uuid = ""
-                if valid_uuid:
+                if valid_uuid and owned_link:
                     subagent_root = link_path.parent / valid_uuid
                     if subagent_root.is_dir() and not subagent_root.is_symlink():
                         shutil.rmtree(subagent_root, ignore_errors=True)
+
+    @classmethod
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+        """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
+        claude_directory = cls.harness_dir(workflow_directory)
+        if not claude_directory.is_dir():
+            return
+        local_profile = str(
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
+        resolved_workflow = workflow_directory.resolve()
+        for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+            cleaned_lines: list[str] = []
+            mutated_history = False
+            try:
+                raw_history_lines = history_file.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for raw_line in raw_history_lines:
+                stripped_line = raw_line.strip()
+                if not stripped_line:
+                    continue
+                try:
+                    parsed_entry = json.loads(stripped_line)
+                except ValueError:
+                    cleaned_lines.append(stripped_line)
+                    continue
+                if isinstance(parsed_entry, dict) and "transcript_link" in parsed_entry:
+                    raw_hist_link = str(parsed_entry.get("transcript_link") or "").strip()
+                    keep_hist_link = False
+                    if raw_hist_link:
+                        hist_candidate = Path(raw_hist_link)
+                        with suppress(OSError):
+                            keep_hist_link = (
+                                hist_candidate.is_absolute()
+                                and hist_candidate.is_symlink()
+                                and hist_candidate.resolve().is_relative_to(resolved_workflow)
+                            )
+                    if not keep_hist_link:
+                        parsed_entry.pop("transcript_link", None)
+                        parsed_entry.pop("native_profile", None)
+                        mutated_history = True
+                        cleaned_lines.append(json.dumps(parsed_entry, ensure_ascii=False))
+                        continue
+                cleaned_lines.append(stripped_line)
+            if mutated_history:
+                with suppress(OSError):
+                    write_private_text(history_file, "\n".join(cleaned_lines) + "\n")
+
+        for record_file in sorted(claude_directory.glob("member-*.session")):
+            try:
+                binding = json.loads(record_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(binding, dict):
+                continue
+            conversation_id = str(binding.get("id") or "").strip()
+            saved_profile = str(binding.get("native_profile") or "").strip()
+            raw_link = str(binding.get("transcript_link") or "").strip()
+            expected_owned = (
+                session_directory(
+                    claude_directory / f"{record_file.name.split('.scope-', 1)[0]}"
+                    if ".scope-" in record_file.name
+                    else record_file
+                )
+                / f"{conversation_id}.jsonl"
+            )
+            link_valid = False
+            if raw_link and saved_profile == local_profile and expected_owned.is_file():
+                link_candidate = Path(raw_link)
+                with suppress(OSError):
+                    if (
+                        link_candidate.is_absolute()
+                        and link_candidate.is_file()
+                        and link_candidate.resolve() == expected_owned.resolve()
+                    ):
+                        link_valid = True
+            if link_valid:
+                continue
+            member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+            history_file = claude_directory / f"{member_stem}.history-sessions"
+            if conversation_id:
+                existing_ids: set[str] = set()
+                existing_lines: list[str] = []
+                if history_file.is_file():
+                    with suppress(OSError):
+                        for raw_line in history_file.read_text(encoding="utf-8").splitlines():
+                            stripped_line = raw_line.strip()
+                            if not stripped_line:
+                                continue
+                            existing_lines.append(stripped_line)
+                            with suppress(ValueError):
+                                parsed_hist = json.loads(stripped_line)
+                                if isinstance(parsed_hist, dict) and isinstance(
+                                    parsed_hist.get("id"), str
+                                ):
+                                    existing_ids.add(parsed_hist["id"])
+                if conversation_id not in existing_ids:
+                    existing_lines.append(json.dumps({"id": conversation_id}, ensure_ascii=False))
+                with suppress(OSError):
+                    write_private_text(history_file, "\n".join(existing_lines) + "\n")
+            with suppress(OSError):
+                record_file.unlink(missing_ok=True)
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers

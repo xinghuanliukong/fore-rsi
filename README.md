@@ -5,15 +5,19 @@
   </picture>
 </h1>
 
-<p align="center">A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
+<p align="center"><strong>The best user of AI is AI itself.</strong><br>A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">English | <a href="README_zh.md">简体中文</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a></p>
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
 - Task layer: Following a Workflow, the team collaborates on a concrete objective—exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
 - Workflow layer: Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow and validating it on the same real tasks—committing improvements for reuse once they demonstrate better results, faster convergence, or lower cost.
 - Infrastructure layer: When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core modules, re-engineer experimental logic into clean foundations, and land changes with human confirmation.
+
+<p align="center">
+  <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and task knowledge" width="840">
+</p>
 
 ## Quick start
 
@@ -111,25 +115,25 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/task-workflows/inference-optimization/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `task-inference` workflow from the ForeRSI root:
 
 ```bash
 forersi --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`default`, `inference`, `rsi-default`, or a custom workflow path; defaults to `default`).
+- `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-To describe your task interactively instead of passing a file, omit `--task`:
+To run a self-contained tabular modeling benchmark locally without GPUs, see [Kaggle House Prices Regression](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
 
 ```bash
 forersi --session my-task
@@ -218,9 +222,11 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 
 | `--workflow` | Use case |
 | --- | --- |
-| `default` | General-purpose five-role workflow for software engineering, algorithm design, and research tasks |
-| `inference` | Inference optimization workflow tailored to a target model, accelerator, and workload across kernels, scheduling, memory management, and communication |
-| `rsi-default` | Three-role workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
+| `task-default` | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, paired with companion `Checker` and `Watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
+| `task-inference` | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
+| `rsi-default` | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
+| `forersi-maintain` | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with standalone `.agents/skills/forersi-maintain/SKILL.md`) for consolidating discoveries into clean ForeRSI code or executing four-pass full-module PR reviews |
+| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Companion verification, trajectory supervision, and knowledge-curation workflows that run attached inside task sessions or standalone against `--reference` sessions |
 | `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 
 ## Documentation
@@ -232,12 +238,28 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
-| [Example Tasks](tasks/README.md) | Maintained inference optimization tasks ready to run with `--task` |
+| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering Kaggle House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Contributing
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
+
+## Citation
+
+```bibtex
+@software{forersi2026,
+  title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
+  author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and
+             Haolun Ma and Jiarun Liu and Jiayao Gong and Ting Zhu and
+             Senyu Yang and Xinlei Pu and Kehao Miao and Junle Chen and
+             Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and
+             Xiaofang Zhou},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/shiweijiezero/fore-rsi}
+}
+```
 
 ## License
 

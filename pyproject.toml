@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forersi"
-version = "0.0.1"
-description = "An RSI framework for agent teams that explore, execute, and improve through feedback."
+version = "0.1.0"
+description = "Recursive self-improvement (RSI) framework for coding agent teams across tasks, workflows, and core runtime."
 dynamic = ["readme"]
 requires-python = ">=3.13"
 license = "Apache-2.0"
@@ -15,7 +15,16 @@ license-files = [
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",
 ]
-keywords = ["agents", "rsi", "self-improvement", "optimization", "workflow"]
+keywords = [
+    "rsi",
+    "recursive-self-improvement",
+    "self-improving-agents",
+    "agent-teams",
+    "multi-agent",
+    "coding-agents",
+    "workflow-evolution",
+    "optimization",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -34,6 +43,7 @@ dependencies = [
     "loguru>=0.8,<1",
     "matplotlib>=3.9,<4",
     "mcp>=2.3.0,<3",
+    "pillow>=10,<14",
     "platformdirs>=4,<5",
     "psutil>=7,<8",
     "pydantic>=2.11,<3",
@@ -45,9 +55,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/shiweijiezero/fore-rsi"
+Homepage = "https://shiweijiezero.github.io/fore-rsi/"
+Documentation = "https://shiweijiezero.github.io/fore-rsi/docs/"
 Repository = "https://github.com/shiweijiezero/fore-rsi"
-Documentation = "https://github.com/shiweijiezero/fore-rsi/blob/main/docs/guide.md"
 Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
 
 [project.scripts]
@@ -56,9 +66,13 @@ fore-rsi = "forersi.__main__:cli"
 frsi = "forersi.__main__:cli"
 
 [project.entry-points."forersi.workflows"]
-default = "forersi.task_workflows.default.workflow:DefaultWorkflow"
-inference = "forersi.task_workflows.inference.workflow:InferenceWorkflow"
-rsi-default = "forersi.rsi_workflows.default.workflow:DefaultRsiWorkflow"
+task-default = "forersi.workflows.task.default.workflow:TaskDefaultWorkflow"
+task-inference = "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow"
+rsi-default = "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow"
+forersi-maintain = "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow"
+sidecar-watchdog = "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow"
+sidecar-checker = "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow"
+sidecar-knowledge = "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -70,8 +84,12 @@ include = ["forersi", "forersi.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"*" = ["prompts/**/*.j2", "knowledge_base/**/*.md"]
+"*" = [
+    "prompts/**/*.j2",
+    "knowledge_base/**/*",
+]
 "forersi.reporting" = ["templates/*.j2"]
+"forersi.ui.tui" = ["assets/*.png"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
 "forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
 "forersi.agent_runtimes.claude_code" = [
@@ -80,3 +98,27 @@ namespaces = false
     "turn_events/hooks/register.js",
     "turn_events/hooks/input_stream.py",
 ]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["**/__pycache__/*", "**/*.py[cod]", "**/.DS_Store"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
+ignore = [
+    "B027",   # Optional lifecycle hooks on BaseAgent/BaseWorkflow/AgentRuntime are intentional no-ops.
+    "RUF001", # Bilingual zh/en UI strings and typography glyphs (·, ×, →, —) are intentional.
+    "RUF002",
+    "RUF003",
+    "SIM112", # Keep standard Windows CamelCase env keys (SystemRoot, ProgramFiles) safe under mock dicts.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/forersi/workflows/**/knowledge_base/**/*.py" = ["E402"]
+
+[tool.ty.src]
+include = ["src/forersi"]
+exclude = ["src/forersi/workflows/**/knowledge_base/**"]

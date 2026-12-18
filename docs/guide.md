@@ -1,8 +1,22 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI User Guide
 
 English | [简体中文](guide_zh.md)
 
-This guide covers writing tasks, configuring agent backends, steering a running team through the Coordinator, and inspecting progress and experiment reports. For installation and first launch, see the [Quick Start](../README.md#quick-start). For command syntax, exit codes, and directory layout, see the [CLI Reference](cli.md).
+This guide covers choosing between task workflows and RSI workflows, writing tasks, configuring agent backends, steering a running team through the Coordinator, and inspecting progress and experiment reports. For installation and first launch, see the [Quick Start](../README.md#quick-start). For command syntax, exit codes, and directory layout, see the [CLI Reference](cli.md).
+
+## Choose a workflow: task workflows and RSI workflows
+
+Before starting a session, pick the workflow category matching what you want to optimize (see [Workflows and Custom Extensions](workflows.md) for architecture details):
+
+- Task workflows (solve a concrete engineering or research problem): Coordinate `Coordinator`, `Explorer`, `Experimenter`, and companion `Checker` and `Watchdog` subworkflows to explore branches and run real evaluations on your codebase. Use `--workflow task-default` for general tasks, `--workflow task-inference` for deep LLM inference optimization, or `--workflow <dir>` for any custom or evolved task workflow directory.
+- RSI workflows (build and evolve a task workflow itself): Use `--workflow rsi-default` so `Coordinator`, `Supervisor`, and `Checker` treat a task workflow directory as baseline `#0`, diagnose recurring bottlenecks from real run trajectories, and validate an upgraded reusable workflow directory on real tasks.
+- Repository maintenance workflows (consolidate ForeRSI code or review PRs): Use `--workflow forersi-maintain` (paired 1-to-1 with `.agents/skills/forersi-maintain/SKILL.md`, which activates by default on Turn 1 when working directly inside the `fore-rsi` repository in Antigravity, Codex, Claude Code, or Pi) to consolidate improvements inside an isolated Git worktree with full local gates and four-pass blind review.
+- Companion sidecar workflows (standalone verification, supervision, or knowledge curation): `sidecar-checker` and `sidecar-watchdog` mount automatically inside task workflows and can also run standalone via `--workflow sidecar-checker --reference <session>` or `--workflow sidecar-watchdog --reference <session>`; `--workflow sidecar-knowledge` curates and merges formal `knowledge_base/` trees.
 
 ## Write a task
 
@@ -14,7 +28,7 @@ You can describe a task interactively in the Coordinator pane or pass a Markdown
 | Fixed constraints | Invariants every candidate must preserve, such as model weights, numerical precision, API behavior, or deployment resource caps |
 | Experiment resources | Total hardware or cluster capacity, independently assignable device slots or concurrency permits, and cleanup verification rules |
 | Evaluation setup | Reference commands, datasets, random seeds, warmup settings, and quality checks for baseline `#0` and full candidate acceptance, plus any fast exploratory checks (such as standalone scripts or single-condition slices; Experimenters prepare shared native host environments, read-only assets, and persistent caches once up front and reuse them across branches) |
-| Team and schedule | Independent role-pool quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`—enabled by default every 1 hour unless customized or disabled), optional per-role backends (`harness`), models, reasoning effort, and concurrent subagent caps (`max_subagents`, default `5` per member), review cadence, time, token, or USD cost budgets, and task-wide stop conditions |
+| Team and schedule | Independent role-pool quotas (`Explorer`, `Checker`, `Experimenter`, and `Watchdog`, enabled every 1 hour by default), optional per-role backends (`harness`), models, reasoning effort, and subagent caps (`max_subagents`, default `5`), time, token, or USD budgets, and task-wide stop conditions |
 
 ### Minimal task template
 
@@ -32,7 +46,7 @@ Save the template below as `task.md`, adapt the commands and resource limits to 
 
 ## Agent team
 
-2 Explorers, 1 Checker, 1 Experimenter, and 1 Watchdog reviewing progress every 20 minutes.
+2 Explorers, 1 Checker, 1 Experimenter, and 1 Watchdog.
 
 ## Experiment resources
 
@@ -59,7 +73,7 @@ Select the default native agent CLI (used by the entry Coordinator and any role 
 forersi --session my-task --harness claude --model sonnet --effort high
 ```
 
-Individual roles—or separate quota slices within the same role—can also run on different backends (`pi`, `codex`, `claude`, or `agy`) inside the same session when declared in your task file or requested through the Coordinator. Before creating a new session, ForeRSI checks whether the startup CLI is installed, runs its official user-level installer if needed, and guides you through native sign-in in the foreground terminal; when a task assigns additional backends to team roles, ForeRSI installs any missing CLI and verifies its credentials before admitting the revision. Inside the session, ForeRSI disables interactive questionnaire and plan-approval widgets across all backends so workflow turns proceed unattended.
+Roles and individual quota slices can run on different backends (`pi`, `codex`, `claude`, or `agy`) inside the same session. Before opening a session, ForeRSI checks whether required CLIs are installed, runs the official user-level installer if missing, and guides native sign-in in the terminal. Inside the session, interactive questionnaire and plan-approval widgets are disabled so workflow turns proceed unattended.
 
 | `--harness` | Native CLI | Supported authentication | Notes |
 | --- | --- | --- | --- |
@@ -94,9 +108,15 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 ### Scale the team, mix backends or models, or enable Watchdog reviews
 
-Ask the Coordinator to change role quotas, assign specific backends (`pi`, `codex`, `claude`, `agy`), models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5` per member; `0` disables subagents) per role, or adjust Watchdog cadence. Rather than bucketing models into rigid binary tiers, `Coordinator` chooses concrete `(harness, model, effort, quota, max_subagents)` allocations per role based on task complexity, available authenticated backends, latency/cost trade-offs, and cross-vendor review diversity (listing the primary `Explorer` allocation first so it leads `#0` and `target_profile.md`, and optionally mixing multiple models or reasoning efforts across `Explorer`, `Checker`, and `Experimenter`), while `Watchdog` inspects live per-model yield (`explorer_model_yield` and `usage_summary.by_model`) and can dynamically rebalance `role_allocations` or `role_quotas` during the run. Unviewed background turns across all four backends (`pi`, `codex`, `claude`, and `agy`) execute headlessly without allocating PTYs, and launch interactive CLIs in place when focused in the sidebar. Within `max_subagents`, each agent chooses subagent `model` and `effort` dynamically per subtask (lighter models for log triage and broad searches; deep reasoning models for independent derivation or cross-vendor code audit) across its CLI's native subagents and can invoke `delegate_subagent` (`agy`, `codex`, `claude`, or `pi`, with configurable `timeout_seconds`) when a subtask needs another CLI backend, an exact model and effort override, or subagent delegation on a CLI without a built-in subagent tool. For example:
+Ask the Coordinator to change role quotas, assign specific backends, models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5`; `0` disables subagents), or adjust Watchdog cadence:
 
-> Use 3 Explorers on claude opus with at most 3 subagents each and 3 Explorers on codex gpt-5.4 with high effort, 2 Checkers (1 on claude opus and 1 on codex gpt-5.4), 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every 20 minutes.
+- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
+- Headless background execution: Unviewed background turns across `pi`, `codex`, `claude`, and `agy` execute headlessly and switch in place to the native interactive CLI when focused in the sidebar.
+- Flexible subagent delegation: Within `max_subagents`, agents use native CLI subagents or `delegate_subagent` (with configurable `timeout_seconds`) for cross-backend or model-specific subtasks.
+
+For example:
+
+> Use 3 Explorers on claude opus with at most 3 subagents each and 3 Explorers on codex gpt-5.4 with high effort, 2 Checkers (1 on claude opus and 1 on codex gpt-5.4), 2 Experimenters on pi sharing 4 GPUs, and 1 Watchdog reviewing progress every hour.
 
 When Experimenter quotas or experiment resource pools change, ForeRSI pauses new measurement dispatches, waits for active benchmarks to drain, updates the shared resource pool, and resizes the Experimenter team before starting queued runs.
 
@@ -128,10 +148,11 @@ You can bound the entire task by wall-clock duration, cumulative token volume, e
 
 ### Pause, stop, or recover from network and quota interruptions
 
-You can stop a running session at any time—either from the Coordinator conversation, from the terminal, or automatically when external faults occur:
+You can stop a running session from the Coordinator conversation, from the terminal, or automatically when external faults occur:
 
-- Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping all in-flight branches and checkpoints resumable, or tell it "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
-- Network and quota resilience: Transient network drops, stream disconnects, and burst rate limits (`429`) trigger automatic exponential backoff and native conversation reconnection without losing in-flight progress. When a role is configured with multiple `(harness, model)` allocations (or a `quota: 0` standby fallback allocation) and one model hits a subscription or billing cap (`402` / quota limit), ForeRSI automatically shifts that role's slots onto its remaining healthy models so working Agent concurrency stays intact while resuming in-flight branches and background experiments in place. If all configured models for a required role are exhausted or connectivity remains down across retries, ForeRSI pauses the clock, checkpoints all active branches, records the cause in `Work progress` and `report.md`, and transitions cleanly to `stopped` so you can continue later with `forersi resume` (including `--model` or Coordinator role updates to switch models).
+- Pause or finish via the Coordinator: Tell the Coordinator "Pause the workflow for now" to stop active work while keeping checkpoints resumable, or "Stop and finish the task now" to retire unfinished branches and write the final `report.md`.
+- Network and rate-limit recovery: Transient disconnects and rate limits (`429`) trigger exponential backoff and native conversation reconnection in place.
+- Multi-model quota failover: When one `(harness, model)` allocation hits a billing or subscription cap, ForeRSI shifts slots onto remaining healthy or standby models on that role; if all models for a required role are exhausted, it checkpoints active branches and transitions cleanly to `stopped` for later `forersi resume`.
 
 ### Start a fresh session referencing prior sessions
 
@@ -139,30 +160,30 @@ When an earlier session has gone through many iterations and you want a clean ne
 
 ```bash
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-round1 sglang-exp-alt \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
-ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, the lead `Explorer` in `explorers` and a `Checker` from `checkers` evaluate whether a referenced session's nodes were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they can seed `#0` directly from the strongest verified node (automatically reconstructing reclaimed checkouts from `workspace.patch` when needed) and selectively adopt complementary `mature` frontier nodes, reusable `shared/` profile and runbook docs, and applicable `knowledge_base/` entries directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
+ForeRSI exposes each referenced session's `report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, and `shared/` directories read-only to the new team while keeping the original sessions untouched. During baseline initialization, the lead `Explorer` in `explorers` and a `Checker` in `sidecar-checker` evaluate whether a referenced session's nodes were measured under task constraints and evaluation protocols compatible with the new run: when compatible, they can seed `#0` directly from the strongest verified node (automatically reconstructing reclaimed checkouts from `workspace.patch` when needed) and selectively adopt complementary `mature` frontier nodes, reusable `shared/` profile and runbook docs, and applicable `knowledge_base/` entries directly into the new pool without re-running baseline benchmarks; when constraints changed, they establish a fresh `#0` baseline while keeping all referenced files readable for cherry-picking code, harnesses, and findings.
 
 ### Supervise, refine, and reuse workflow directories
 
-Use the built-in `--workflow rsi-default` RSI workflow (`Coordinator`, `Supervisor`, `Checker`) either to design an initial `v1` workflow from scratch or to supervise and refine an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Supervisor` serves as unified workflow architect and inner-session lead—inspecting raw inner transcripts and artifacts, refactoring candidate directories (`workspaces/<id>-<name>/`), running `<3s` `forersi.preflight_workflow_directory` checks with automatic archival under `explorations/<id>-<name>/archive/rev-<k>/` (`save_workflow_candidate`), and operating inner sessions directly via native Bash commands and runtime control files—while `Checker` wakes lazily in a fresh context to independently verify `mature` promotions (`promote_candidate`) and session completion (`finish`):
+Use the built-in `--workflow rsi-default` RSI workflow (`Coordinator`, `Supervisor`, `Checker`) either to design an initial `v1` workflow from scratch or to supervise and refine an existing `#0` workflow alongside live or `--reference` Layer-1 sessions. `Supervisor` serves as unified workflow architect and inner-session lead—inspecting raw inner transcripts and artifacts directly, editing candidate directories (`workspaces/<id>-<name>/`), verifying them in Bash, and operating inner sessions directly via native CLI and runtime control files—while `Checker` wakes lazily in a fresh context to independently verify `mature` promotions (`promote_candidate`) and session completion (`finish`):
 
 ```bash
 # Run Layer-2 RSI workflow supervision and refinement
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/rsi-workflows/rsi-inference.md
+  --task tasks/rsi-default/rsi-inference.md
 
 # Run any resulting mature candidate workflow directory directly on new tasks
 forersi --session sglang-next \
   --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 - Directory-first reuse: Any directory containing `workflow.py` (plus optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/` template overrides, and `knowledge_base/` entries) loads out of the box via `--workflow <dir>` without wrapper manifests, and can serve as `#0` for subsequent RSI workflow rounds.
@@ -209,18 +230,19 @@ When an exploration item is approved for measurement, its status changes to `que
 
 ### Navigate the ForeRSI terminal and Work progress
 
-Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `forersi --session NAME`, or resume execution directly with `forersi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (grouped by role pool—`global`, `watchdogs`, `explorers`, `checkers`, and `experimenters` in task workflows, or `global`, `supervisors`, and `designers` in RSI workflows—with background and standby panes launching their interactive CLIs on demand when first focused so large teams and historical views stay lightweight), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving an active `running` team executing in the background (or cleanly closing an unresumed standby/archived view), or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. Above the left-sidebar footer, ForeRSI displays the live workflow status badge (`● Running`, `⏸ Paused`, `■ Stopped`, `✓ Completed`, or `✕ Failed`) alongside `⏸ Pause`, `▶ Resume`, and `■ Terminate` controls.
+Select `Work progress` at the top of the ForeRSI sidebar, reopen any saved session from your shell with `forersi --session NAME` (or stream a remote server session's data deltas for local rendering with `forersi --ssh user@host --session NAME`), or resume execution directly with `forersi resume --session NAME`. ForeRSI manages all session panes as a unified workspace: use the sidebar or native navigation shortcuts to switch between `Work progress` and agent panes (grouped by role pool—`global`, `explorers`, and `experimenters` in task workflows alongside companion `sidecar-checker` and `sidecar-watchdog` subworkflows under `Subworkflows`, or `global`, `supervisors`, and `checkers` in RSI workflows, plus an expandable `Task sessions` tree for drilling into managed inner runs—with background and standby panes viewing saved transcripts directly and launching interactive CLIs on demand), click `EN/中文` in the bottom-left sidebar footer to switch the workspace and `Work progress` between English and Chinese, click `detach` in the middle of the footer (or press `Ctrl+B` then `q`) to detach while leaving an active `running` team executing in the background (or cleanly closing an unresumed standby/archived view), or press `Ctrl+C` twice in a live or standby workspace (once in an offline archived view) to stop the session. Above the left-sidebar footer, ForeRSI displays the live workflow status badge (`● Running`, `⏸ Paused`, `■ Stopped`, `✓ Completed`, or `✕ Failed`) alongside `⏸ Pause`, `▶ Resume`, and `■ Terminate` controls.
 
 Inside `Work progress`:
 
-- Top status, filter, and cost bar: The left side shows active `Exploration pool` slots against quota (such as `3/4`, or `Paused` when `0`), any experiment blocker, and clickable status dots (`● Exploring`, `● Experimenting`, `○ Not adopted`) that toggle node visibility. The right-aligned badge (`$1.52 · 567K tok (55% cache)`, including `/ $budget` or `/ budget` caps when set) stays visible at any terminal width and opens `Cost & usage` on click.
-- Upper graph pane (`Exploration graph` and `Agent team`):
-  - `Exploration graph` arranges baseline `#0` and derived nodes left-to-right by generation with status-colored borders, dashed `┄ #ID ┄` skip bridges, `├►` multi-parent collectors, ancestor/descendant path highlighting on selection, and a horizontal `Watchdog #1` -> `Watchdog #2` review chain underneath. Use `−` and `+` in the divider to zoom between 50% and 150% (click the percentage to reset to 100%, or press `-`, `+`/`=`, and `0` when focused), and scroll horizontally or vertically with trackpad/wheel gestures or click-and-drag panning.
-  - `Agent team` displays three live zones—`Control & oversight` (`coordinator`, `watchdogs`, and the shared `Review pool` of `checker` agents), `Exploration pool` (`explorer-k` cards, items waiting to conclude, and pending explorer slots), and `Experiment pool` (`experimenter` workers, leased units, and active `#ID` runs)—alongside live active subagent counts (`sub K/M`) on running cards, and opens automatically during initialization before `#0` is registered.
+- Top view tabs, status filter, and cost bar: Switch the upper pane across `Exploration graph` and `Agent team` (plus `Progress charts` on terminals that support inline Kitty PNG graphics) at the top left, alongside active `Exploration pool` slots against quota (such as `3/4`, or `Paused` when `0`), any experiment blocker, and clickable status dots (`● Exploring`, `● Experimenting`, `○ Not adopted`) that toggle node visibility. The right-aligned badge (`$1.52 · 567K tok (55% cache)`, including `/ $budget` or `/ budget` caps when set) stays visible at any terminal width and opens `Cost & usage` on click.
+- Upper graph pane (`Exploration graph`, `Agent team`, and optional `Progress charts`):
+  - `Exploration graph` arranges baseline `#0` and derived nodes left-to-right by generation with author and model badges, status-colored borders, dashed `┄ #ID ┄` skip bridges, `├►` multi-parent collectors, ancestor/descendant path highlighting on selection, and a wrapped `Watchdog #1` -> `Watchdog #2` review strip underneath. Use `−` and `+` in the divider to zoom between 50% and 150% (click the percentage to reset to 100%, or press `-`, `+`/`=`, and `0` when focused), and scroll horizontally or vertically with trackpad/wheel gestures or click-and-drag panning.
+  - `Agent team` displays three live zones—`Control & oversight` (`coordinator` alongside companion `Watchdog` and `Checker` statuses), `Exploration pool` (`explorer-k` cards, items waiting to conclude, and pending explorer slots), and `Experiment pool` (`experimenter` workers, leased units, and active `#ID` runs)—alongside live active subagent counts (`sub K/M`) on running cards, and opens automatically during initialization before `#0` is registered.
+  - `Progress charts` appears automatically on terminals supporting inline Kitty PNG graphics, rendering a full-width high-DPI `Milestones` or `Search trajectory` PNG switcher across six X-axes (`Time`, `Step`, `Cost`, `Calls`, `Tokens`, and `Compute`); on character-only terminals the tab is omitted, and real PNG charts open directly by selecting `Milestones chart` or `Trajectory chart` and clicking any metric header in `Overview`.
   - Click any card or use arrow keys to select it, click the divider arrow to collapse or expand the lower pane, and drag the divider to resize panes.
 - Lower detail tabs:
-  - Session tabs stay pinned on the left: `Overview` (task goal, condition-grouped comparison tables and exploration list showing all branches without folding, colored by status and lineage advancement), `Cost & usage` (session KPIs, configured budget progress, `By role` / `By model` / `By node` breakdowns, and a collapsible member table), `Message space` (expandable cross-workgroup files under `<session>/shared/` grouped by directory), and `Task knowledge` (expandable session entries under `<session>/knowledge_base/`).
-  - Selecting an exploration node adds `Proposal` and `Experiments` tabs (node banner with owning pool, Experimenter, parents, duration, per-node cost, and—in RSI workflow sessions—associated `Task sessions` alongside the compact session badge on each graph card, plus collapsible commands, request, technical record, and parent controls); selecting a Watchdog card opens `Watchdog report`. Dragging to select text in any lower-pane detail view copies directly to your clipboard.
+  - Session tabs stay pinned on the left: `Overview` (collapsible task goal, subordinate subworkflows and task sessions, condition-grouped comparison tables with a `Milestones chart` / `Trajectory chart` selector and clickable metric column headers that open the corresponding high-DPI PNG, and exploration list with collapsible unadopted branches), `Cost & usage` (session KPIs, configured budget progress, and collapsible `By role`, `By model`, `By node`, and `Members` tables), `Message space` (collapsible scope groups and expandable cross-workgroup files under `<session>/shared/`), and `Task knowledge` (collapsible `Domain knowledge`, `Meta-knowledge`, and category groups under `<session>/knowledge_base/`).
+  - Selecting an exploration node adds `Proposal` and `Experiments` tabs (node banner with owning pool, Experimenter, parents, duration, and per-node cost, plus a collapsible `Subworkflows` table for drilling directly into any subordinate workflow bound to that node and returning with `Esc`, alongside collapsible conclusion, proposal summary, iteration log, measurements, parent controls, experiment details, request, and commands); selecting a Watchdog card opens `Watchdog report` with collapsible review sections. Dragging to select text anywhere in the lower pane copies directly to your clipboard without triggering section or row clicks.
 
 ### Resolve blocked items and unconfirmed cleanup
 
@@ -231,11 +253,11 @@ A `Blocked` badge in `Work progress` highlights an item that requires operator o
 
 ### Read report.md and progress charts
 
-In the `default` workflow, ForeRSI maintains a live Markdown report at `<output-dir>/<session>/report.md` alongside progress charts under `<output-dir>/<session>/report_assets/`:
+In the `task-default` workflow, ForeRSI maintains a live Markdown report at `<output-dir>/<session>/report.md` alongside progress charts under `<output-dir>/<session>/report_assets/`:
 
 - Task summary, metric progress, efficiency, cost, and distilled knowledge: Records the task goal, final outcome (when stopped or completed), latest independent Watchdog review link, a `Metric progress` table comparing `#0` baseline and the current strongest node (including unbeaten streaks across subsequent settled nodes) side by side, active runtime, measured experiment wall-clock and device unit-time, deduplicated LLM token usage (uncached input, cache read, cache write, output, and prompt-cache hit rate) with estimated USD cost and per-node active duration broken down across roles, models, and nodes, reasons for early-stopped branches, links to items with unconfirmed cleanup, an `Explorations` table (with per-node `Duration`) linking directly to each node's `progress.md` and `record.md`, and a `Knowledge base` index linking verified `knowledge` and `meta-knowledge` entries curated primarily by Watchdog under `<session>/knowledge_base/`.
 - Baseline `#0` and gain percentages: `Measurements` groups comparison tables by `condition` (up to six metrics per table) and combines each measured value with its signed percentage change against `#0` in a single cell (`1250 (+25%)`), listing `#0` alongside branches measured under that condition while keeping exploratory `reference` checks inside each node's own `progress.md`, `record.md`, and archived `experiment_report.stage-<k>-<seconds>s.json` files. Gains compare `valid` measurements against root baseline `#0` under identical conditions; positive percentages always indicate improvement (`↑` higher is better, `↓` lower is better), while missing or zero baselines omit percentage deltas.
-- Adopted milestones vs search history charts (with both `time` and `step` X-axes): Each measured condition and metric section embeds an `Adopted milestones` chart (ordered by actual breakthrough completion, showing per-node duration on each callout and `@ runtime` on step ticks) and a `Search history` chart (plotted against active session runtime across all valid, screening, multi-stage `advance_experiment`, and failed evaluations, with collapsible alternate X-axis views switching milestones to active runtime and search history to completed evaluation steps).
+- Adopted milestones vs search history charts (with both `time` and `step` X-axes): Each measured condition and metric section embeds an `Adopted milestones` chart (ordered by breakthrough completion with two-tier score + mechanism shorthand callouts) and a `Search history` chart (plotting the monotonic best-so-far frontier alongside valid and screening trials across active session runtime, plus optional horizontal comparison lines for external `reference_benchmarks` supplied in the task spec, with collapsible alternate `time` and `step` X-axis views).
 
 ### Model pricing and custom overrides
 

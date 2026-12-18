@@ -24,12 +24,14 @@ from forersi.agent_runtimes.usage import (
     build_session_usage_summary,
     collect_session_usage,
     collect_single_member_usage,
+    normalize_short_harness,
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.config import AgentConfig, WorkflowConfig
+from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -40,7 +42,16 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.task import TaskSubmission
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+
+__all__ = [
+    "AgentT",
+    "BaseWorkflow",
+    "ReferenceSession",
+    "SharedCache",
+]
 
 AgentT = TypeVar("AgentT", bound="BaseAgent")
 
@@ -117,7 +128,9 @@ class SharedCache:
 
     def workflow_dir(self, workflow_name: str) -> Path:
         """Return `<cache-dir>/workflows/<workflow_name>` for workflow-specific reusable assets."""
-        slug = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in workflow_name).strip("-")
+        slug = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in workflow_name).strip(
+            "-"
+        )
         if not slug:
             raise ValueError(f"Invalid workflow cache namespace: {workflow_name!r}")
         return self.root / "workflows" / slug
@@ -162,6 +175,7 @@ class BaseWorkflow(ABC):
 
     workflow_name: ClassVar[str]
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {}
+    companion_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
@@ -190,6 +204,8 @@ class BaseWorkflow(ABC):
             else resolve_project_path(Path("./cache"))
         )
         self.shared_cache = SharedCache(self.cache_directory)
+        self.shared_docs = SharedDocs(self.session_directory)
+        self.shared_directory = self.shared_docs.directory.resolve()
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         from forersi.agent_runtimes.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
@@ -200,6 +216,8 @@ class BaseWorkflow(ABC):
         self.agent_scheduler: AgentScheduler = AgentScheduler(
             role_classes=self.agent_roles,
             default_harness=self.default_agent_config.harness,
+            companion_role_names=self.companion_role_names,
+            default_elastic_slots=config.elastic_slots,
         )
         self.workgroups: Workgroups = Workgroups(self)
         self.resume = False
@@ -218,41 +236,27 @@ class BaseWorkflow(ABC):
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
-        from forersi.agent_runtimes.base_runtime import AgentRuntime
-
-        self.standby_viewer_runtimes: list[AgentRuntime] = []
         self.standby_started_at: float = time.monotonic()
         self.standby_last_client_check: float = 0.0
         self.standby_saw_terminal_server: bool = False
         self.standby_saw_attached_client: bool = False
         self.standby_unattached_since: float | None = None
+        self.parent_usage_listener: Callable[[], None] | None = None
+        self.parent_auth_listener: Callable[[str, bool], None] | None = None
+        self.auth_required_harnesses: set[str] = set()
+        self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
 
-    def inspected_session_directories(self) -> tuple[Path, ...]:
-        """Return additional read-only session directories authorized for `inspect_session_trajectories`."""
-        return ()
-
-    def allowed_inspection_roots(self) -> tuple[Path, ...]:
-        """Return parent directories under which sibling/child sessions may be inspected read-only."""
-        return ()
+    def save_checkpoint(self) -> None:
+        """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
         _ = agent
         return ()
-
-    def role_conversation_reset_tokens(
-        self,
-        role_name: str,
-        *,
-        continuous: bool = False,
-    ) -> int | None:
-        """Return custom prompt-token rotation threshold for `role_name`, or `None` for runtime defaults."""
-        _ = (role_name, continuous)
-        return None
 
     def team_graph_metadata(self) -> dict[str, object]:
         """Return optional workflow-neutral pool queues and cross-pool links for `AgentTeamGraph`.
@@ -287,7 +291,9 @@ class BaseWorkflow(ABC):
         """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
         configs: dict[str, AgentConfig] = {}
         task_store = getattr(self, "task", None)
-        existing_revision = getattr(task_store, "current_task", None) if task_store is not None else None
+        existing_revision = (
+            getattr(task_store, "current_task", None) if task_store is not None else None
+        )
         if existing_revision is None:
             return configs
         default_harness = self.config.harness_or_default
@@ -307,23 +313,6 @@ class BaseWorkflow(ABC):
                 auto_compact_percent=saved_team.effective_auto_compact_percent,
             )
         return configs
-
-    async def release_standby_viewer_runtimes(self, *, preserve_panes: bool) -> None:
-        """Close standby viewer runtimes, preserving dormant panes in place when resuming live work."""
-        if not self.standby_viewer_runtimes:
-            return
-        runtimes = list(self.standby_viewer_runtimes)
-        self.standby_viewer_runtimes.clear()
-        if preserve_panes:
-            await asyncio.gather(
-                *(rt.handoff_to_dormant() for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
-        else:
-            await asyncio.gather(
-                *(rt.close(fast=True) for rt in runtimes),  # type: ignore[attr-defined]
-                return_exceptions=True,
-            )
 
     async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
         """Return `True` when an unactivated standby host loses all attached terminal clients."""
@@ -362,16 +351,28 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflow_runtimes.workspace_patches import (
+            reclaim_retired_workspaces,
+        )
 
-        task = Task(session_directory)
+        task = Task(session_directory, auto_start_clock=False)
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
         pool = ExplorationPool(session_directory)
         for item in pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
+                baseline_ok = not item.experiment_spec or any(
+                    m.status == "valid" for m in item.measurements
+                )
+                status = (
+                    "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
+                )
                 pool.update(item.exploration_id, status=status, branch_stop_reason=stop.reason)
+        reclaim_retired_workspaces(
+            pool,
+            session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
+        )
         record_path = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
@@ -404,9 +405,10 @@ class BaseWorkflow(ABC):
             by_node=self.by_node_usage if self.node_usage_loaded else None,
             member_watermarks=self.member_usage_watermarks if self.node_usage_loaded else None,
         )
-        self.cached_member_usages = {
-            (m.workgroup, m.agent, m.harness): m for m in summary.members
-        }
+        self.cached_member_usages = {(m.workgroup, m.agent, m.harness): m for m in summary.members}
+        if self.node_usage_loaded:
+            self.by_node_usage = dict(summary.by_node)
+            self.member_usage_watermarks = dict(summary.member_watermarks)
         self.cached_usage_summary = summary
         return summary
 
@@ -424,13 +426,41 @@ class BaseWorkflow(ABC):
             }
             self.cached_usage_summary = saved
         if self.resume:
-            # Snapshot any pre-existing member transcripts lacking a watermark before the first
-            # resumed turn executes, preventing pre-upgrade or pre-crash spend from bleeding onto new nodes.
+            # Snapshot any pre-existing member transcripts lacking or exceeding a saved watermark
+            # before the first resumed turn executes, preventing pre-crash spend from bleeding onto new nodes.
             live_baseline = self.collect_usage()
             for member in live_baseline.members:
                 wm_key = f"{member.workgroup}/{member.agent}/{member.harness}"
-                if wm_key not in self.member_usage_watermarks:
-                    self.member_usage_watermarks[wm_key] = member.usage
+                existing_wm = self.member_usage_watermarks.get(wm_key)
+                if (
+                    existing_wm is None
+                    or member.usage.total_tokens > existing_wm.total_tokens
+                    or member.usage.cost_usd > existing_wm.cost_usd
+                ):
+                    self.member_usage_watermarks[wm_key] = (
+                        member.usage
+                        if existing_wm is None
+                        else TokenUsage(
+                            turns=max(existing_wm.turns, member.usage.turns),
+                            input_tokens=max(existing_wm.input_tokens, member.usage.input_tokens),
+                            cache_read_tokens=max(
+                                existing_wm.cache_read_tokens, member.usage.cache_read_tokens
+                            ),
+                            cache_write_tokens=max(
+                                existing_wm.cache_write_tokens, member.usage.cache_write_tokens
+                            ),
+                            output_tokens=max(
+                                existing_wm.output_tokens, member.usage.output_tokens
+                            ),
+                            cost_usd=round(max(existing_wm.cost_usd, member.usage.cost_usd), 6),
+                            priced_tokens=max(
+                                existing_wm.priced_tokens, member.usage.priced_tokens
+                            ),
+                            unpriced_tokens=max(
+                                existing_wm.unpriced_tokens, member.usage.unpriced_tokens
+                            ),
+                        )
+                    )
 
     def record_member_turn_usage(
         self,
@@ -444,14 +474,11 @@ class BaseWorkflow(ABC):
         only the finishing member's transcript(s) in O(1) (`collect_single_member_usage`) and
         coalesces burst `runtime/usage.json` writes so large agent fleets avoid O(N^2) disk scans.
         """
-        from forersi.agent_runtimes import canonical_harness_name
-
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
             if self.cached_usage_summary is None and not self.cached_member_usages:
                 self.collect_usage()
-            canonical = canonical_harness_name(agent.agent_runtime.agent_config.harness)
-            short_harness = "agy" if canonical == "antigravity" else canonical
+            short_harness = normalize_short_harness(agent.agent_runtime.harness_name)
             wg_name = agent.workgroup.workgroup_name
             agent_name = agent.agent_name
             member_key = (wg_name, agent_name, short_harness)
@@ -475,13 +502,24 @@ class BaseWorkflow(ABC):
             )
             if matched is None:
                 if self.cached_usage_summary is not None:
-                    self.on_usage_updated(self.cached_usage_summary)
+                    self.notify_usage_listeners(self.cached_usage_summary)
                 return
 
             self.cached_member_usages[member_key] = matched
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
+            task_store = getattr(self, "task", None)
+            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
+            resolved_active = (
+                live_active
+                if live_active > 0
+                else (
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                )
+            )
             if delta.total_tokens <= 0 and delta.cost_usd <= 0.0:
                 if wm_key not in self.member_usage_watermarks:
                     self.member_usage_watermarks[wm_key] = matched.usage
@@ -489,11 +527,7 @@ class BaseWorkflow(ABC):
                     tuple(self.cached_member_usages.values()),
                     by_node=self.by_node_usage,
                     member_watermarks=self.member_usage_watermarks,
-                    active_seconds=(
-                        self.cached_usage_summary.active_seconds
-                        if self.cached_usage_summary is not None
-                        else None
-                    ),
+                    active_seconds=resolved_active,
                     experiment_seconds=(
                         self.cached_usage_summary.experiment_seconds
                         if self.cached_usage_summary is not None
@@ -506,23 +540,21 @@ class BaseWorkflow(ABC):
                     ),
                 )
                 self.cached_usage_summary = updated_idle
-                self.on_usage_updated(updated_idle)
+                self.notify_usage_listeners(updated_idle)
                 return
 
             self.member_usage_watermarks[wm_key] = matched.usage
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
-                for node_id, share in zip(clean_ids, delta.split(len(clean_ids))):
-                    self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(share)
+                for node_id, share in zip(clean_ids, delta.split(len(clean_ids)), strict=True):
+                    self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(
+                        share
+                    )
             updated = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
                 by_node=self.by_node_usage,
                 member_watermarks=self.member_usage_watermarks,
-                active_seconds=(
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
-                ),
+                active_seconds=resolved_active,
                 experiment_seconds=(
                     self.cached_usage_summary.experiment_seconds
                     if self.cached_usage_summary is not None
@@ -537,7 +569,7 @@ class BaseWorkflow(ABC):
             self.cached_usage_summary = updated
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
-            self.on_usage_updated(updated)
+            self.notify_usage_listeners(updated)
 
     def record_ephemeral_member_usage(
         self,
@@ -557,10 +589,10 @@ class BaseWorkflow(ABC):
                 self.collect_usage()
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
-                for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids))):
-                    self.by_node_usage[node_id] = self.by_node_usage.get(
-                        node_id, TokenUsage()
-                    ).add(share)
+                for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids)), strict=True):
+                    self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(
+                        share
+                    )
 
             eph_harness = f"ephemeral:{harness}"
             wg_name = agent.workgroup.workgroup_name
@@ -579,13 +611,11 @@ class BaseWorkflow(ABC):
                 )
             else:
                 merged_by_model = dict(prior.by_model)
-                merged_by_model[model_label] = merged_by_model.get(
-                    model_label, TokenUsage()
-                ).add(call_usage)
+                merged_by_model[model_label] = merged_by_model.get(model_label, TokenUsage()).add(
+                    call_usage
+                )
                 merged_models = (
-                    prior.models
-                    if model_label in prior.models
-                    else (*prior.models, model_label)
+                    prior.models if model_label in prior.models else (*prior.models, model_label)
                 )
                 self.cached_member_usages[member_key] = replace(
                     prior,
@@ -595,14 +625,20 @@ class BaseWorkflow(ABC):
                     by_model=merged_by_model,
                 )
 
+            task_store = getattr(self, "task", None)
+            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
             updated = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
                 by_node=self.by_node_usage,
                 member_watermarks=self.member_usage_watermarks,
                 active_seconds=(
-                    self.cached_usage_summary.active_seconds
-                    if self.cached_usage_summary is not None
-                    else None
+                    live_active
+                    if live_active > 0
+                    else (
+                        self.cached_usage_summary.active_seconds
+                        if self.cached_usage_summary is not None
+                        else None
+                    )
                 ),
                 experiment_seconds=(
                     self.cached_usage_summary.experiment_seconds
@@ -623,7 +659,7 @@ class BaseWorkflow(ABC):
             if not updated.is_empty:
                 save_session_usage(self.session_directory, updated)
                 self.last_usage_written_at = time.monotonic()
-            self.on_usage_updated(updated)
+            self.notify_usage_listeners(updated)
 
     def list_team_members(
         self,
@@ -668,16 +704,354 @@ class BaseWorkflow(ABC):
                     "active_subagents": agent.active_subagent_count(),
                     "max_subagents": agent.effective_max_subagents(),
                     "native_session_id": runtime.native_session_id(),
-                    "transcript_path": str(files[0]) if files else None,
+                    "transcript_path": str(files[-1]) if files else None,
                 }
                 if caller is not None:
                     entry["is_self"] = agent is caller
                 members.append(entry)
         return members
 
+    async def deliver_agent_notice(
+        self,
+        agent: BaseAgent,
+        message: str,
+        *,
+        sender: BaseAgent | str | None = None,
+        steer: bool = True,
+    ) -> bool:
+        """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
+        from forersi.workflow_runtimes.base_agent import (
+            TURN_RUNTIME_EXCEPTIONS,
+            AgentState,
+        )
+
+        if steer and agent.state == AgentState.RUNNING:
+            try:
+                async with asyncio.timeout(5.0):
+                    await agent.send_message(message, mode="steer")
+                return True
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                logger.warning(
+                    "Could not steer {} immediately; queued notice for next turn: {}",
+                    agent.get_full_name(),
+                    error,
+                )
+        can_queue = (
+            agent.state != AgentState.FAILED
+            and not agent.agent_runtime.closed
+            and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
+        )
+        if can_queue:
+            agent.add_to_inbox(message, sender=sender)
+            self.save_checkpoint()
+            return True
+        return False
+
+    async def send_team_message(
+        self,
+        *,
+        sender: BaseAgent,
+        scope: SharedVisibilityScope,
+        message: str,
+        target: str | None = None,
+        urgent: bool = False,
+    ) -> dict[str, object]:
+        """Persist a scoped message (`global`, `workgroup`, or `member`) and notify matching teammates.
+
+        Visibility and delivery contract:
+            - `scope="global"`    --> writes `shared/messages/global.md` and notifies all internal
+              working teammates across workgroups (excluding the operator `Coordinator` entry pane
+              and independent blind `Checker` reviewers).
+            - `scope="workgroup"` --> writes `shared/messages/workgroups/<wg>.md` and notifies
+              teammates in `target` (defaulting to `sender.workgroup.workgroup_name`).
+            - `scope="member"`    --> writes `shared/messages/direct/<wg>--<agent>.md` and notifies
+              the single addressed teammate (`<workgroup>/<agent>` or unambiguous `<agent>`).
+        """
+        if scope not in ("global", "workgroup", "member"):
+            raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
+        clean_msg = message.strip()
+        if not clean_msg:
+            raise ValueError("message must be non-empty.")
+        if len(clean_msg) > 4000:
+            raise ValueError(
+                "message exceeds 4000 characters; write detailed artifacts under `<session>/shared/` "
+                "and reference the file path in your message."
+            )
+
+        sender_id = sender.get_full_name()
+        delivered_to: list[str] = []
+
+        def is_entry_or_coordinator(candidate: BaseAgent) -> bool:
+            return (
+                candidate.agent_runtime.is_entry_pane
+                or candidate.role_name == "Coordinator"
+                or type(candidate) in self.agent_scheduler.entry_roles
+            )
+
+        def is_eligible_recipient(candidate: BaseAgent) -> bool:
+            return (
+                candidate is not sender
+                and not is_entry_or_coordinator(candidate)
+                and candidate.role_name != "Checker"
+            )
+
+        if scope == "global":
+            if target is not None and target.strip() and target.strip().lower() != "global":
+                raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
+            resolved_audience = "global"
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="global",
+                audience="global",
+                message=clean_msg,
+            )
+            notice = f"[Team message · global from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            for wg in self.workgroups.values():
+                if wg.workgroup_name == "checkers":
+                    continue
+                for member in tuple(wg.agents.values()):
+                    if is_eligible_recipient(member) and await self.deliver_agent_notice(
+                        member, notice, sender=sender, steer=urgent
+                    ):
+                        delivered_to.append(member.get_full_name())
+                if wg.workgroup_name != self.config.GLOBAL_WORKGROUP_NAME:
+                    for saved_name in tuple(wg.saved_member_names):
+                        if saved_name not in wg.agents:
+                            wg.stash_saved_inbox(
+                                saved_name, [{"sender": sender_id, "message": notice}]
+                            )
+                            self.save_checkpoint()
+                            delivered_to.append(f"{wg.workgroup_name}/{saved_name}")
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        if scope == "workgroup":
+            raw_wg = (
+                target.strip() if target and target.strip() else sender.workgroup.workgroup_name
+            )
+            wg = self.workgroups.workgroups_by_name.get(raw_wg)
+            if wg is None:
+                lowered = raw_wg.lower()
+                matched_wgs = [
+                    candidate_wg
+                    for candidate_wg in self.workgroups.values()
+                    if candidate_wg.workgroup_name.lower() == lowered
+                    or any(a.role_name.lower() == lowered for a in candidate_wg.agents.values())
+                ]
+                if len(matched_wgs) == 1:
+                    wg = matched_wgs[0]
+            if wg is None:
+                known = sorted(
+                    name
+                    for name in self.workgroups
+                    if name not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers")
+                )
+                raise ValueError(
+                    f"Unknown workgroup {raw_wg!r} (available workgroups: {known or list(self.workgroups)})."
+                )
+            if wg.workgroup_name == "checkers" or any(
+                a.role_name == "Checker" for a in wg.agents.values()
+            ):
+                raise ValueError("Independent Checker workgroups do not accept team messages.")
+            if (
+                wg.workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
+                and all(is_entry_or_coordinator(a) for a in wg.agents.values())
+                and not wg.saved_member_names
+            ):
+                raise ValueError(
+                    "Use scope='global' to broadcast across all working roles rather than targeting the Coordinator workgroup."
+                )
+            resolved_audience = wg.workgroup_name
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="workgroup",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = (
+                f"[Team message · workgroup:{resolved_audience} from {sender_id} (`{channel_path}`)]\n"
+                f"{clean_msg}"
+            )
+            for member in tuple(wg.agents.values()):
+                if is_eligible_recipient(member) and await self.deliver_agent_notice(
+                    member, notice, sender=sender, steer=urgent
+                ):
+                    delivered_to.append(member.get_full_name())
+            for saved_name in tuple(wg.saved_member_names):
+                if saved_name not in wg.agents:
+                    wg.stash_saved_inbox(saved_name, [{"sender": sender_id, "message": notice}])
+                    self.save_checkpoint()
+                    delivered_to.append(f"{wg.workgroup_name}/{saved_name}")
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        raw_member = target.strip() if target and target.strip() else ""
+        if not raw_member:
+            raise ValueError(
+                "Pass `target='<workgroup>/<agent>'` (or unambiguous `'<agent>'`) when scope='member'."
+            )
+        target_agent: BaseAgent | None = None
+        saved_target: tuple[Workgroup, str] | None = None
+        if "/" in raw_member:
+            wg_part, agent_part = raw_member.split("/", 1)
+            wg = self.workgroups.workgroups_by_name.get(wg_part.strip())
+            if wg is not None:
+                target_agent = wg.agents.get(agent_part.strip())
+                if target_agent is None and agent_part.strip() in wg.saved_member_names:
+                    saved_target = (wg, agent_part.strip())
+        else:
+            matches = [
+                member
+                for candidate_wg in self.workgroups.values()
+                for member in candidate_wg.agents.values()
+                if member.agent_name == raw_member
+            ]
+            if len(matches) > 1:
+                options = [m.get_full_name() for m in matches]
+                raise ValueError(
+                    f"Ambiguous member name {raw_member!r}; qualify as `<workgroup>/<agent>` ({options})."
+                )
+            if len(matches) == 1:
+                target_agent = matches[0]
+            else:
+                saved_matches = [
+                    (candidate_wg, raw_member)
+                    for candidate_wg in self.workgroups.values()
+                    if raw_member in candidate_wg.saved_member_names
+                ]
+                if len(saved_matches) == 1:
+                    saved_target = saved_matches[0]
+
+        if target_agent is not None:
+            if target_agent is sender:
+                raise ValueError("Cannot send a direct message to yourself.")
+            if is_entry_or_coordinator(target_agent):
+                raise ValueError(
+                    "The operator-facing entry pane does not accept peer team messages."
+                )
+            if target_agent.role_name == "Checker":
+                raise ValueError("Independent Checker agents do not accept team messages.")
+            resolved_audience = target_agent.get_full_name()
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="member",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            if await self.deliver_agent_notice(target_agent, notice, sender=sender, steer=urgent):
+                delivered_to.append(resolved_audience)
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        if saved_target is not None:
+            saved_wg, saved_name = saved_target
+            if saved_wg.workgroup_name == "checkers":
+                raise ValueError("Independent Checker agents do not accept team messages.")
+            resolved_audience = f"{saved_wg.workgroup_name}/{saved_name}"
+            if resolved_audience == sender_id:
+                raise ValueError("Cannot send a direct message to yourself.")
+            channel_path = self.shared_docs.append_message(
+                sender=sender_id,
+                scope="member",
+                audience=resolved_audience,
+                message=clean_msg,
+            )
+            notice = f"[Team message · direct from {sender_id} (`{channel_path}`)]\n{clean_msg}"
+            saved_wg.stash_saved_inbox(saved_name, [{"sender": sender_id, "message": notice}])
+            self.save_checkpoint()
+            delivered_to.append(resolved_audience)
+            return {
+                "scope": scope,
+                "audience": resolved_audience,
+                "delivered_to": delivered_to,
+                "channel_path": str(channel_path),
+            }
+
+        known_members = [
+            m["member"]
+            for m in self.list_team_members(caller=sender, include_retired=True)
+            if not m.get("is_self") and m.get("role") not in ("Coordinator", "Checker")
+        ]
+        raise ValueError(f"Unknown team member {raw_member!r} (eligible members: {known_members}).")
+
+    def effective_sidebar_state(self, agent: BaseAgent) -> str:
+        """Return `agent`'s published state, surfacing `'auth_required'` on entry/Coordinator and affected backends."""
+        raw = agent.state.value
+        if self.shutting_down or raw in ("retired", "failed"):
+            return raw
+        if self.auth_required_harnesses and (
+            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+        ):
+            return "auth_required"
+        if raw == "paused":
+            return raw
+        if raw == "sleeping" and (
+            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+        ):
+            return "ready"
+        if (
+            raw == "ready"
+            and not agent.agent_runtime.is_entry_pane
+            and agent.role_name != "Coordinator"
+            and agent.active_step_name is not None
+        ):
+            return "running"
+        return raw
+
+    def set_harness_auth_required(self, harness_name: str, required: bool) -> None:
+        """Update live sign-in-required status for `harness_name` and refresh Coordinator/sidebar badges."""
+        key = normalize_short_harness(harness_name)
+        if not key:
+            return
+        changed = False
+        if required:
+            if key not in self.auth_required_harnesses:
+                self.auth_required_harnesses.add(key)
+                changed = True
+        elif key in self.auth_required_harnesses:
+            self.auth_required_harnesses.discard(key)
+            changed = True
+        if self.parent_auth_listener is not None:
+            self.parent_auth_listener(key, required)
+        if not changed:
+            return
+        self.publish_agent_states()
+        if self.shutting_down:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.sync_sidebar_auth_badges())
+        self.auth_badge_sync_tasks.add(task)
+        task.add_done_callback(self.auth_badge_sync_tasks.discard)
+
+    async def sync_sidebar_auth_badges(self) -> None:
+        """Push `effective_sidebar_state` to every mounted terminal pane (including `Coordinator`)."""
+        for wg in self.workgroups.values():
+            for agent in list(wg.agents.values()):
+                if agent.agent_runtime.pane_id is None or self.shutting_down:
+                    continue
+                await agent.agent_runtime.publish_agent_state_to_pane(
+                    self.effective_sidebar_state(agent)
+                )
+
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
-        if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
+        if self.storage_abandoned or (self.shutting_down and not paused_all):
             return
         states_file = self.runtime_directory / "agent_states.json"
         members: list[dict[str, object]] = []
@@ -687,14 +1061,12 @@ class BaseWorkflow(ABC):
                 model, effort = runtime.model_selection()
                 files = runtime.conversation_files()
                 active_nodes = (
-                    ()
-                    if paused_all
-                    else tuple(nid for nid in agent.active_usage_node_ids() if nid)
+                    () if paused_all else tuple(nid for nid in agent.active_usage_node_ids() if nid)
                 )
                 state_val = (
                     "paused"
                     if (paused_all and agent.state.value != "failed")
-                    else agent.state.value
+                    else self.effective_sidebar_state(agent)
                 )
                 members.append(
                     {
@@ -710,9 +1082,23 @@ class BaseWorkflow(ABC):
                         "active_subagents": 0 if paused_all else agent.active_subagent_count(),
                         "max_subagents": agent.effective_max_subagents(),
                         "native_session_id": runtime.native_session_id(),
-                        "transcript_path": str(files[0]) if files else None,
+                        "transcript_path": str(files[-1]) if files else None,
                     }
                 )
+        if self.standby and states_file.is_file():
+            live_keys = {(m["workgroup"], m["agent"]) for m in members}
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                existing = json.loads(states_file.read_text(encoding="utf-8"))
+                raw_members = existing.get("members") if isinstance(existing, dict) else None
+                if isinstance(raw_members, list):
+                    for entry in raw_members:
+                        if (
+                            isinstance(entry, dict)
+                            and (entry.get("workgroup"), entry.get("agent")) not in live_keys
+                        ):
+                            if paused_all and entry.get("state") != "failed":
+                                entry["state"] = "paused"
+                            members.append(entry)
         if paused_all and not members:
             if not states_file.is_file():
                 return
@@ -730,11 +1116,18 @@ class BaseWorkflow(ABC):
                     paused_payload = json.dumps({"members": raw_members}, ensure_ascii=False) + "\n"
                     write_private_text(states_file, paused_payload)
                     st = states_file.stat()
-                    self.last_published_states_entry = ((st.st_mtime_ns, st.st_size), paused_payload)
+                    self.last_published_states_entry = (
+                        (st.st_mtime_ns, st.st_size),
+                        paused_payload,
+                    )
             return
 
         payload_obj: dict[str, object] = {"members": members}
         if not paused_all:
+            if self.auth_required_harnesses:
+                payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)
+            if quota_notices := self.agent_scheduler.quota_notices_snapshot():
+                payload_obj["quota_notices"] = quota_notices
             with suppress(Exception):
                 for key, val in self.team_graph_metadata().items():
                     if key != "members" and val:
@@ -771,9 +1164,7 @@ class BaseWorkflow(ABC):
                 loop = None
             if loop is not None:
                 if self.pending_usage_handle is None:
-                    self.pending_usage_handle = loop.call_later(
-                        0.15, self.flush_pending_usage
-                    )
+                    self.pending_usage_handle = loop.call_later(0.15, self.flush_pending_usage)
                 return
         self.flush_pending_usage()
 
@@ -809,8 +1200,175 @@ class BaseWorkflow(ABC):
             self.last_usage_written_at = time.monotonic()
         return summary
 
+    def notify_usage_listeners(self, summary: SessionUsageSummary) -> None:
+        """Invoke `on_usage_updated` and propagate nested subworkflow spend to any parent workflow."""
+        self.on_usage_updated(summary)
+        if self.parent_usage_listener is not None:
+            self.parent_usage_listener()
+
+    def refresh_from_subworkflow_usage(self) -> None:
+        """Fold live nested subworkflow usage deltas into this parent session's summary and budgets."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            task_store = getattr(self, "task", None)
+            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
+            resolved_active = (
+                live_active
+                if live_active > 0
+                else (
+                    self.cached_usage_summary.active_seconds
+                    if self.cached_usage_summary is not None
+                    else None
+                )
+            )
+            updated = self.collect_usage(active_seconds=resolved_active)
+            if not updated.is_empty:
+                self.persist_usage_coalesced(updated)
+            self.notify_usage_listeners(updated)
+
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
+
+    async def run_subworkflow(
+        self,
+        workflow: str | Path | type[BaseWorkflow],
+        *,
+        task: str | Path | TaskSubmission,
+        name: str | None = None,
+        node_id: str | None = None,
+        references: Sequence[str | Path] = (),
+        harness: str | None = None,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        max_attempts: int | None = None,
+        resume: bool | None = None,
+        configure_workflow: Callable[[BaseWorkflow], None] | None = None,
+    ) -> SubworkflowResult:
+        """Execute or resume a subordinate workflow headless under `<session>/subworkflows/<name>/`.
+
+        Shares this session's loopback `ToolMcpHost` and `SharedCache`, rolls token/USD spend up
+        into this session (and `node_id` when supplied) for unified cost accounting and budget
+        enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
+        displays the run directly with 1-click drill-down.
+        """
+        from forersi.workflow_runtimes.subworkflows import (
+            SubworkflowBinding,
+            build_subworkflow_result,
+            materialize_subworkflow_task,
+            resolve_resumable_subworkflow_name,
+            resolve_subworkflow_target,
+            subworkflows_directory,
+            summarize_subworkflow_outcome,
+            upsert_subworkflow_binding,
+        )
+        from forersi.workflow_runtimes.task import Task, TaskSubmission
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
+        clean_node_id = node_id.strip() if node_id and node_id.strip() else None
+        sub_root = subworkflows_directory(self.session_directory)
+        sub_name, should_resume = resolve_resumable_subworkflow_name(
+            self.session_directory,
+            workflow_name=workflow_cls.workflow_name,
+            requested_name=name,
+            node_id=clean_node_id,
+            resume=resume,
+        )
+        sub_dir = (sub_root / sub_name).resolve()
+        if isinstance(task, TaskSubmission):
+            pre_submission: TaskSubmission | None = task
+            task_path: Path | None = None
+        else:
+            pre_submission = None
+            task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
+
+        child_config = WorkflowConfig(
+            workflow_name=workflow_spec,
+            task=task_path,
+            references=tuple(str(ref) for ref in references if str(ref).strip()),
+            harness=harness or self.default_agent_config.harness,
+            entry_model=model if model is not None else self.config.entry_model,
+            entry_effort=effort if effort is not None else self.config.entry_effort,
+            max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
+            max_rounds_without_progress=self.config.max_rounds_without_progress,
+            elastic_slots=self.config.elastic_slots,
+            auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
+        )
+        runner = WorkflowRunner(
+            workflow_class=workflow_cls,
+            workflow_config=child_config,
+            session_name=sub_name,
+            output_dir=sub_root,
+            cache_dir=self.cache_directory,
+            resume=should_resume,
+            workflow_spec=workflow_spec,
+            shared_tool_mcp_host=self.tool_mcp_host,
+            parent_node_id=clean_node_id,
+        )
+        child_task_store = getattr(runner.workflow, "task", None)
+        if pre_submission is not None and isinstance(child_task_store, Task):
+            current_rev = child_task_store.current_task
+            if current_rev is None or current_rev.task_submission != pre_submission:
+                child_task_store.publish_task(pre_submission, allow_clear_stop=True)
+        if configure_workflow is not None:
+            configure_workflow(runner.workflow)
+        runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
+        runner.workflow.parent_auth_listener = self.set_harness_auth_required
+        if not self.storage_abandoned:
+            upsert_subworkflow_binding(
+                self.session_directory,
+                SubworkflowBinding(
+                    name=sub_name,
+                    workflow_name=workflow_cls.workflow_name,
+                    directory=sub_dir,
+                    node_id=clean_node_id,
+                    state=WorkflowState.RUNNING.value,
+                ),
+            )
+
+        final_state = WorkflowState.FAILED
+        summary = ""
+        try:
+            final_state = await runner.run("")
+        except asyncio.CancelledError:
+            if self.storage_abandoned:
+                runner.workflow.storage_abandoned = True
+            final_state = WorkflowState.STOPPED
+            raise
+        finally:
+            if self.storage_abandoned:
+                runner.workflow.storage_abandoned = True
+            runner.workflow.parent_usage_listener = None
+            runner.workflow.parent_auth_listener = None
+            summary = summarize_subworkflow_outcome(
+                sub_dir,
+                fallback_reason=runner.workflow.stop_reason or "",
+            )
+            if not self.storage_abandoned:
+                upsert_subworkflow_binding(
+                    self.session_directory,
+                    SubworkflowBinding(
+                        name=sub_name,
+                        workflow_name=workflow_cls.workflow_name,
+                        directory=sub_dir,
+                        node_id=clean_node_id,
+                        state=final_state.value,
+                        summary=summary,
+                    ),
+                )
+                self.refresh_from_subworkflow_usage()
+
+        return build_subworkflow_result(
+            name=sub_name,
+            workflow_name=workflow_cls.workflow_name,
+            state=final_state,
+            subworkflow_directory=sub_dir,
+            node_id=clean_node_id,
+            summary=summary,
+            usage=runner.workflow.collect_usage(),
+        )
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently.
@@ -832,8 +1390,8 @@ class BaseWorkflow(ABC):
                         self.stop_reason = self.describe_unhandled_failure(error)
                     raise
                 finally:
+                    self.shutting_down = True
                     if failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason):
-                        self.shutting_down = True
                         self.publish_agent_states(paused_all=True)
                     await self.close_workflow()
         except BaseException as error:
@@ -845,7 +1403,6 @@ class BaseWorkflow(ABC):
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
-            await self.release_standby_viewer_runtimes(preserve_panes=False)
             final_paused = failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
             if final_paused:
                 self.publish_agent_states(paused_all=True)
@@ -858,7 +1415,9 @@ class BaseWorkflow(ABC):
                     if isinstance(result, asyncio.CancelledError):
                         raise result
                     if isinstance(result, BaseException):
-                        logger.warning("Workgroup member cleanup failed during shutdown: {}", result)
+                        logger.warning(
+                            "Workgroup member cleanup failed during shutdown: {}", result
+                        )
             if not self.standby and not self.storage_abandoned:
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
         return outcome or WorkflowState.COMPLETED
@@ -881,6 +1440,8 @@ class BaseWorkflow(ABC):
 
     async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
+        if not workspace_id:
+            return
         session_name = self.session_directory.name
         try:
             from forersi.agent_runtimes.saved_transcript import (
@@ -895,9 +1456,7 @@ class BaseWorkflow(ABC):
             info = json.loads(info_res.stdout)
             if not info.get("running"):
                 return
-            ws_res = await run_terminal(
-                ["workspace", "list"], session_name, capture_output=True
-            )
+            ws_res = await run_terminal(["workspace", "list"], session_name, capture_output=True)
             workspaces = json.loads(ws_res.stdout).get("result", {}).get("workspaces", ())
             if not any(ws.get("workspace_id") == workspace_id for ws in workspaces):
                 return
@@ -907,8 +1466,9 @@ class BaseWorkflow(ABC):
                 self.session_directory,
                 workspace_id,
                 paused_members=paused_set,
+                role_configs=self.saved_standby_role_configs(),
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
     async def start_entry_agent(
@@ -924,7 +1484,7 @@ class BaseWorkflow(ABC):
         """Start the primary user-facing agent with CLI `--model` and `--effort` overrides.
 
         Called by workflow subclasses inside `run_workflow` (e.g. `CoordinatorAgent` in
-        `DefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`,
+        `TaskDefaultWorkflow`). Focuses the agent's pane in `workspace_id` when `focus_pane=True`,
         or mounts it as a zero-PTY dormant pane in standby when `dormant=True`.
         """
         target_group = workgroup if workgroup is not None else self.workgroups.global_workgroup
@@ -940,6 +1500,7 @@ class BaseWorkflow(ABC):
             if has_cli_override
             else None
         )
+        headless_only = not workspace_id
         return await self.agent_scheduler.create_agent(
             agent_class=agent_class,
             workgroup=target_group,
@@ -947,8 +1508,8 @@ class BaseWorkflow(ABC):
             workflow=self,
             workspace_id=workspace_id,
             is_entry_agent=True,
-            focus_pane=focus_pane,
-            dormant=dormant,
+            focus_pane=focus_pane and not headless_only,
+            dormant=dormant or headless_only,
             initial_state=initial_state,
         )
 

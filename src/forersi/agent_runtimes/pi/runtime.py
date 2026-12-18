@@ -23,6 +23,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
+from forersi.agent_runtimes.account_profiles import (
+    PI_AMBIENT_KEY_ENV_VARS,
+    has_local_pi_credentials,
+)
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     run_auth_probe,
@@ -31,7 +35,6 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
-    sanitize_conversation_scope,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -44,8 +47,17 @@ from forersi.agent_runtimes.installation import find_installed_cli, get_or_insta
 from forersi.agent_runtimes.pricing import int_field
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.utils.paths import stage_runtime_asset, write_private_text
+from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
+
+__all__ = [
+    "PI_AMBIENT_KEY_ENV_VARS",
+    "IpcEndpoint",
+    "PiAgentRuntime",
+    "has_local_pi_credentials",
+    "parse_pi_ephemeral_jsonl",
+    "pi_agent_directory",
+]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -198,9 +210,7 @@ class PiAgentRuntime(AgentRuntime):
             else {}
         )
         try:
-            ready, _ = await cls.check_credentials(
-                executable, model=model, environment=environment
-            )
+            ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
             return ready
         except (OSError, SystemExit):
             return False
@@ -354,54 +364,11 @@ class PiAgentRuntime(AgentRuntime):
             record = self.session_directory / "session.jsonl"
             if record.is_file():
                 archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                record.replace(archive_path)
+                await asyncio.to_thread(replace_path, record, archive_path)
                 archived = True
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
-
-    async def stash_conversation(self, scope: str) -> bool:
-        """Move `session.jsonl` to `scope-<scope>.jsonl` so usage stays monotonic and resumable."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            stashed = False
-            self.session_id = None
-            record = self.session_directory / "session.jsonl"
-            if record.is_file():
-                scope_path = self.session_directory / f"scope-{safe}.jsonl"
-                if scope_path.is_file():
-                    scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
-                record.replace(scope_path)
-                stashed = True
-            if self.workspace_id is not None and (stashed or not self.dormant):
-                await self.suspend_to_dormant_pane()
-            return stashed
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Swap `scope-<scope>.jsonl` back into `session.jsonl` for seamless in-node continuation."""
-        safe = sanitize_conversation_scope(scope)
-        async with self.lifecycle, self.message_lock:
-            scope_path = self.session_directory / f"scope-{safe}.jsonl"
-            if not scope_path.is_file():
-                return False
-            await self.prepare_for_conversation_reset()
-            self.session_id = None
-            record = self.session_directory / "session.jsonl"
-            if record.is_file():
-                record.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
-            scope_path.replace(record)
-            if self.workspace_id is not None:
-                await self.suspend_to_dormant_pane()
-            return True
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Archive `scope-<scope>.jsonl` once a node settles permanently."""
-        safe = sanitize_conversation_scope(scope)
-        scope_path = self.session_directory / f"scope-{safe}.jsonl"
-        if scope_path.is_file():
-            with suppress(OSError):
-                scope_path.replace(self.session_directory / f"archive-{uuid4().hex}.jsonl")
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
@@ -534,7 +501,10 @@ class PiAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Pi member owns an active, stashed, or archived `.jsonl` conversation."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
@@ -741,7 +711,9 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 provider = status.get("provider")
                 return False, provider if isinstance(provider, str) else None
-            detail = (stderr or stdout).strip() or f"Pi credentials for model {model!r} are invalid."
+            detail = (
+                stderr or stdout
+            ).strip() or f"Pi credentials for model {model!r} are invalid."
             raise SystemExit(f"forersi: {detail}")
 
         if has_local_pi_credentials(environment):
@@ -874,42 +846,6 @@ def parse_pi_ephemeral_jsonl(
         cache_write_tokens=cw,
         output_tokens=out,
         provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
-    )
-
-
-PI_AMBIENT_KEY_ENV_VARS = (
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "XAI_API_KEY",
-    "MISTRAL_API_KEY",
-    "GROQ_API_KEY",
-    "DEEPSEEK_API_KEY",
-)
-
-
-def has_local_pi_credentials(environment: dict[str, str]) -> bool:
-    """Return `True` when Pi's `auth.json` or standard provider env vars already hold credentials."""
-    merged_env = os.environ | environment
-    if any(merged_env.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
-        return True
-    override = merged_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = Path(override).expanduser().absolute() if override else Path.home() / ".pi" / "agent"
-    auth_file = profile_dir / "auth.json"
-    if not auth_file.is_file():
-        return False
-    try:
-        parsed = json.loads(auth_file.read_bytes())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    return any(
-        (isinstance(val, str) and bool(val.strip()))
-        or (isinstance(val, dict) and any(bool(v) for v in val.values()))
-        for val in parsed.values()
     )
 
 

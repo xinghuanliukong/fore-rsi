@@ -8,17 +8,19 @@ import inspect
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, TypeVar, overload
 
 import httpx2
 from loguru import logger
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticUndefined
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes import (
@@ -29,10 +31,45 @@ from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
+from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.workgroup import Workgroup
+
+__all__ = [
+    "BURST_RATE_LIMIT_RE",
+    "GENERIC_QUOTA_EXCEEDED_RE",
+    "INVALID_API_KEY_RE",
+    "INVALID_MODEL_RE",
+    "NON_RETRYABLE_TURN_RE",
+    "QUOTA_EXHAUSTED_RE",
+    "SESSION_AUTH_EXPIRED_RE",
+    "TRANSIENT_CONTINUATION_PROMPT",
+    "TURN_RUNTIME_EXCEPTIONS",
+    "UPSTREAM_TRANSIENT_RE",
+    "AgentNonRetryableTurnError",
+    "AgentQuotaExhaustedError",
+    "AgentState",
+    "AgentTransientTurnError",
+    "AgentTurnError",
+    "BaseAgent",
+    "ExpectedToolCalls",
+    "InboxMessage",
+    "StepCallOutcome",
+    "StepModelT",
+    "StepModelValidator",
+    "StepToolCalls",
+    "ToolSubmissionStatus",
+    "build_step_retry_prompt",
+    "build_step_submission_tool",
+    "classify_turn_error",
+    "extract_quota_errors",
+    "first_recoverable_fault",
+    "list_team_members",
+    "send_team_message",
+    "step_model_tool_name",
+]
 
 
 class AgentState(StrEnum):
@@ -64,6 +101,7 @@ class ExpectedToolCalls:
     require_all: bool = True
 
     def __post_init__(self) -> None:
+        """Reject empty `tools` sets so every workflow step tracks at least one MCP tool."""
         if not self.tools:
             raise ValueError(f"Step {self.step!r} must name at least one expected tool.")
 
@@ -89,6 +127,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|out of credits"
     r"|out of extra usage"
     r"|usage[_ ]limit[_ ]reached"
+    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
+    r"|upgrade your (?:subscription|plan)"
     r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
     r"|exhausted your capacity"
     r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
@@ -98,7 +138,8 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
-    r"quota[_ ]exceeded|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
+    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
     re.IGNORECASE,
 )
 
@@ -109,15 +150,21 @@ BURST_RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-AUTH_EXPIRED_RE = re.compile(
+INVALID_API_KEY_RE = re.compile(
     r"invalid[_ ]api[_ ]key"
-    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)"
-    r"|authentication[_ ]error"
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
+    re.IGNORECASE,
+)
+
+SESSION_AUTH_EXPIRED_RE = re.compile(
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
     r"|token[_ ]expired"
-    r"|not logged in"
+    r"|not logged in(?:to)?"
     r"|\b(?:unauthorized|unauthenticated)\b"
     r"|\b(?:http|status)[_ =:]*401\b"
     r"|re-authenticate"
+    r"|please sign in"
     r"|sign in again",
     re.IGNORECASE,
 )
@@ -208,20 +255,95 @@ class StepToolCalls:
         )
 
 
+StepModelT = TypeVar("StepModelT", bound=BaseModel)
+type StepModelValidator[T: BaseModel] = Callable[[T], T | Awaitable[T | None] | None]
+
+
+def step_model_tool_name(model_cls: type[BaseModel]) -> str:
+    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
+    declared = getattr(model_cls, "tool_name", None)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
+
+
+def build_step_submission_tool(agent: "BaseAgent", model_cls: type[BaseModel]) -> AgentTool:
+    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
+    tool_name = step_model_tool_name(model_cls)
+    parameters: list[inspect.Parameter] = []
+    annotations: dict[str, Any] = {}
+    factory_fields: set[str] = set()
+    for field_name, field_info in model_cls.model_fields.items():
+        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        if field_info.is_required():
+            default = inspect.Parameter.empty
+        elif field_info.default_factory is not None:
+            factory_fields.add(field_name)
+            default = None
+            annotation = annotation | None
+        else:
+            default = None if field_info.default is PydanticUndefined else field_info.default
+        parameters.append(
+            inspect.Parameter(
+                field_name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=default,
+                annotation=annotation,
+            )
+        )
+        annotations[field_name] = annotation
+    annotations["return"] = dict[str, object]
+
+    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        agent.require_tool_submission(tool_name)
+        payload = {
+            key: value
+            for key, value in kwargs.items()
+            if not (key in factory_fields and value is None)
+        }
+        try:
+            parsed = model_cls.model_validate(payload)
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+        validator = agent.active_step_validators.get(model_cls)
+        if validator is not None:
+            try:
+                outcome = validator(parsed)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+            except ToolError:
+                raise
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            if isinstance(outcome, model_cls):
+                parsed = outcome
+        agent.active_step_result = parsed
+        return {"ok": True}
+
+    tool_fn: Any = submit_step_model
+    tool_fn.__name__ = tool_name
+    tool_fn.__qualname__ = tool_name
+    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
+    tool_fn.__annotations__ = annotations
+    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
+    return submit_step_model
+
+
 class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
-    Subclasses set `role_name`, bind role-specific MCP tools with `register_agent_tool`,
-    assign `self.system_prompt` in `__init__`, and drive turns natively through `AgentRuntime`
-    (`request_submission()` or `send_message()`).
+    Subclasses set `role_name`, declare typed step schemas in `step_models` (consumed via `ask()`)
+    or bind multi-call MCP tools with `register_agent_tool`, assign `self.system_prompt` in
+    `__init__`, and drive turns natively through `AgentRuntime`.
     """
 
     role_name: ClassVar[str]
+    step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
-    DEFAULT_CONVERSATION_RESET_TOKENS: ClassVar[int] = 90_000
-    CONTINUOUS_CONVERSATION_RESET_TOKENS: ClassVar[int] = 180_000
 
     def __init__(
         self,
@@ -231,6 +353,7 @@ class BaseAgent:
         *,
         workflow: "BaseWorkflow",
         tools: Sequence[AgentTool] = (),
+        step_models: Sequence[type[BaseModel]] = (),
     ) -> None:
         """Construct the agent and register its observed role MCP tools."""
         self.agent_name = agent_name
@@ -249,11 +372,22 @@ class BaseAgent:
         )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
+        self.foreground_turn_lock = asyncio.Lock()
+        self.registered_step_models: dict[type[BaseModel], str] = {}
+        self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
+        self.active_step_result: BaseModel | None = None
         self.subagent_condition = asyncio.Condition()
         self.active_ephemeral_subagents = 0
         bound_tools = list(tools)
+        for model_cls in dict.fromkeys((*self.step_models, *step_models)):
+            t_name = step_model_tool_name(model_cls)
+            self.registered_step_models[model_cls] = t_name
+            if not any(existing.__name__ == t_name for existing in bound_tools):
+                bound_tools.append(build_step_submission_tool(self, model_cls))
         if not any(tool.__name__ == list_team_members.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(list_team_members, caller=self))
+        if not any(tool.__name__ == send_team_message.__name__ for tool in bound_tools):
+            bound_tools.append(register_agent_tool(send_team_message, caller=self))
         if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
@@ -273,6 +407,10 @@ class BaseAgent:
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+        self.agent_runtime.on_auth_required_changed = lambda required: (
+            workflow.set_harness_auth_required(self.agent_runtime.harness_name, required)
+        )
+        self.on_entry_activated: Callable[[], None] | None = None
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
@@ -343,7 +481,7 @@ class BaseAgent:
         return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
 
     @asynccontextmanager
-    async def acquire_subagent_slot(self) -> AsyncIterator[None]:
+    async def acquire_subagent_slot(self) -> AsyncGenerator[None]:
         """Enforce `max_subagents` dynamically across concurrent `delegate_subagent` calls."""
         async with self.subagent_condition:
             while True:
@@ -374,6 +512,75 @@ class BaseAgent:
     # ------------------------------------------------------------------
     # Core workflow turn execution and step-tool submission loop
     # ------------------------------------------------------------------
+
+    @overload
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: Literal[False] = False,
+    ) -> StepModelT:
+        """Overload returning a non-optional `StepModelT` when `allow_incomplete` is `False`."""
+
+    @overload
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: Literal[True],
+    ) -> StepModelT | None:
+        """Overload returning `StepModelT | None` when `allow_incomplete` is `True`."""
+
+    async def ask(
+        self,
+        prompt: str,
+        response_model: type[StepModelT],
+        *,
+        step: str | None = None,
+        validate: StepModelValidator[StepModelT] | None = None,
+        max_attempts: int | None = None,
+        retry_prompt: str | None = None,
+        allow_incomplete: bool = False,
+    ) -> StepModelT | None:
+        """Request and return a validated `response_model` instance submitted through its MCP tool."""
+        tool_name = self.registered_step_models.get(response_model)
+        if tool_name is None:
+            raise ValueError(
+                f"Declare `{response_model.__name__}` in `{type(self).__name__}.step_models` before calling `ask()`."
+            )
+        expected = ExpectedToolCalls(
+            step=step or tool_name,
+            tools=frozenset({tool_name}),
+        )
+        self.active_step_result = None
+        if validate is not None:
+            self.active_step_validators[response_model] = validate
+        try:
+            submitted = await self.request_submission(
+                prompt,
+                expected,
+                max_attempts=max_attempts,
+                retry_prompt=retry_prompt,
+            )
+            result = self.active_step_result
+            if submitted and isinstance(result, response_model):
+                return result
+            if allow_incomplete:
+                return None
+            raise RuntimeError(f"{self.agent_name} failed to complete `{tool_name}`.")
+        finally:
+            self.active_step_validators.pop(response_model, None)
+            self.active_step_result = None
 
     async def request_submission(
         self,
@@ -407,6 +614,25 @@ class BaseAgent:
         if limit <= 0:
             return False
 
+        async with self.foreground_turn_lock:
+            return await self.execute_locked_submission(
+                prompt,
+                expected,
+                limit=limit,
+                retry_prompt=retry_prompt,
+                is_step_complete=is_step_complete,
+            )
+
+    async def execute_locked_submission(
+        self,
+        prompt: str,
+        expected: ExpectedToolCalls,
+        *,
+        limit: int,
+        retry_prompt: str | None = None,
+        is_step_complete: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Run one serialized `request_submission` attempt loop while holding `foreground_turn_lock`."""
         if self.step_tool_calls is not None and self.step_tool_calls.outcome is not None:
             self.step_tool_calls = None
 
@@ -431,10 +657,19 @@ class BaseAgent:
                     sent_this_attempt = True
                     await self.wait_for_settle()
                     self.model_verified = True
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, False
+                    )
                     prompt_accepted = True
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
-                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                    accepted_this_attempt = (
+                        sent_this_attempt and self.agent_runtime.last_prompt_accepted
+                    )
+                    if (
+                        sent_this_attempt
+                        and not accepted_this_attempt
+                        and self.last_dispatched_inbox
+                    ):
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
                         prompt_accepted = True
@@ -451,15 +686,26 @@ class BaseAgent:
                     ):
                         calls.outcome = "submitted"
                         self.model_verified = True
-                        if not self.base_workflow.shutting_down and not await self.agent_runtime.is_healthy():
+                        target_idle = self.idle_state
+                        if (
+                            not self.base_workflow.shutting_down
+                            and not await self.agent_runtime.is_healthy()
+                        ):
                             with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                                if await self.agent_runtime.reconnect(initial_state=AgentState.SLEEPING.value):
-                                    self.state = AgentState.SLEEPING
+                                if await self.agent_runtime.reconnect(
+                                    initial_state=target_idle.value
+                                ):
+                                    self.state = target_idle
                         if self.state == AgentState.RUNNING:
-                            await self.set_state(AgentState.SLEEPING)
+                            await self.set_state(target_idle)
                         return True
                     # Disarm the interrupted turn without consuming a tool-validation attempt.
-                    if sent_this_attempt and calls is not None and calls.expected is expected and calls.outcome is None:
+                    if (
+                        sent_this_attempt
+                        and calls is not None
+                        and calls.expected is expected
+                        and calls.outcome is None
+                    ):
                         calls.outcome = "interrupted"
                     transient_failures = await self.recover_after_turn_error(
                         error,
@@ -477,7 +723,10 @@ class BaseAgent:
                 except BaseException:
                     # Disarm expected tools immediately on cancellation so a late native call cannot
                     # mutate workflow state after the caller releases its checkout or assignment.
-                    if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
+                    if (
+                        self.step_tool_calls is not None
+                        and self.step_tool_calls.expected is expected
+                    ):
                         self.step_tool_calls = None
                     raise
 
@@ -502,15 +751,18 @@ class BaseAgent:
                     active_prompt = next_prompt
             return status == "submitted"
         finally:
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids()
-            )
+            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
             if self.active_step_name == expected.step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
         """Execute an unstructured turn without required tool submissions (such as `study_framework`)."""
+        async with self.foreground_turn_lock:
+            await self.execute_locked_unstructured_turn(prompt, step=step)
+
+    async def execute_locked_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
+        """Run one serialized unstructured turn while holding `foreground_turn_lock`."""
         active_prompt = prompt
         prompt_accepted = False
         transient_failures = 0
@@ -524,10 +776,19 @@ class BaseAgent:
                     sent_this_attempt = True
                     await self.wait_for_settle()
                     self.model_verified = True
+                    self.base_workflow.set_harness_auth_required(
+                        self.agent_runtime.harness_name, False
+                    )
                     return
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
-                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                    accepted_this_attempt = (
+                        sent_this_attempt and self.agent_runtime.last_prompt_accepted
+                    )
+                    if (
+                        sent_this_attempt
+                        and not accepted_this_attempt
+                        and self.last_dispatched_inbox
+                    ):
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
                         prompt_accepted = True
@@ -544,9 +805,7 @@ class BaseAgent:
                             "then continue from your existing context and finish the current step."
                         )
         finally:
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids()
-            )
+            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
             if self.active_step_name == step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
@@ -570,7 +829,8 @@ class BaseAgent:
         exhaustion, shutdown, closed runtimes, or when `reconnect()` reports no saved conversation.
 
         Recovery flow:
-            classify_turn_error --> quota/auth or attempt > limit --> mark FAILED & raise
+            classify_turn_error --> quota/auth --> mark FAILED & raise
+                                --> attempt > limit (transient) --> state READY (preserve instance & session) & raise
                                 --> backoff sleep --> runtime healthy?
                                     +-- Yes --> return `attempt` (caller resends)
                                     +-- No  --> `reconnect()`
@@ -584,18 +844,25 @@ class BaseAgent:
             else self.get_full_name()
         )
         while True:
-            if self.base_workflow.shutting_down or self.state in (AgentState.RETIRED, AgentState.FAILED):
+            if self.base_workflow.shutting_down or self.state in (
+                AgentState.RETIRED,
+                AgentState.FAILED,
+            ):
                 raise error
+            detail = str(error).strip() or type(error).__name__
+            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
             )
-            if (
-                isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError))
-                or attempt > limit
-            ):
+            if isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError)):
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     typed_error.agent = self
                 await self.set_state(AgentState.FAILED)
+                raise typed_error from error
+            if attempt > limit:
+                if self.state not in (AgentState.RETIRED, AgentState.FAILED):
+                    await self.set_state(AgentState.READY)
                 raise typed_error from error
 
             delay = min(self.MAX_TRANSIENT_BACKOFF_SECONDS, base_delay * (2 ** (attempt - 1)))
@@ -613,9 +880,14 @@ class BaseAgent:
                 raise typed_error from error
             if await self.agent_runtime.is_healthy():
                 return attempt
-            logger.info("{} control channel disconnected; reconnecting saved conversation", self.get_full_name())
+            logger.info(
+                "{} control channel disconnected; reconnecting saved conversation",
+                self.get_full_name(),
+            )
             try:
-                reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+                reconnected = await self.agent_runtime.reconnect(
+                    initial_state=AgentState.READY.value
+                )
             except TURN_RUNTIME_EXCEPTIONS as reconnect_error:
                 if (
                     self.base_workflow.shutting_down
@@ -623,7 +895,9 @@ class BaseAgent:
                     or self.agent_runtime.closed
                 ):
                     raise reconnect_error from error
-                logger.warning("{} reconnect attempt failed: {}", self.get_full_name(), reconnect_error)
+                logger.warning(
+                    "{} reconnect attempt failed: {}", self.get_full_name(), reconnect_error
+                )
                 error = reconnect_error
                 attempt += 1
                 continue
@@ -644,7 +918,7 @@ class BaseAgent:
         """Prepend unread inbox messages, arm `expected_tool_calls`, and dispatch `message`.
 
         Called by `request_submission`, unstructured role steps (`study_framework`), and
-        live task-revision steering (`DefaultWorkflow.update_task_to_agents`).
+        live task-revision steering (`TaskDefaultWorkflow.update_task_to_agents`).
 
         Delivery flow:
             wait_for_operator_turn() --> arm StepToolCalls tracker --> drain inbox
@@ -653,11 +927,16 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
+            await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
-            raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
+            raise RuntimeError(
+                f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts."
+            )
         if mode == "steer" and self.state != AgentState.RUNNING:
-            raise RuntimeError(f"{self.agent_name} is not running a workflow turn (`{self.state.value}`).")
+            raise RuntimeError(
+                f"{self.agent_name} is not running a workflow turn (`{self.state.value}`)."
+            )
 
         previous_step_tool_calls = self.step_tool_calls
         if mode == "queue":
@@ -739,9 +1018,7 @@ class BaseAgent:
                 )
 
         watcher = asyncio.create_task(log_pending_turn())
-        linger_settler = asyncio.create_task(
-            self.agent_runtime.settle_lingering_completed_turn()
-        )
+        linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
         try:
             await self.agent_runtime.wait_for_settle()
         finally:
@@ -752,7 +1029,7 @@ class BaseAgent:
             for deferred_notice in self.agent_runtime.drain_unconsumed_steers():
                 self.add_to_inbox(deferred_notice)
         if self.state == AgentState.RUNNING:
-            await self.set_state(AgentState.SLEEPING)
+            await self.set_state(self.idle_state)
 
     def require_tool_submission(self, tool_name: str, *, allow_multiple: bool = False) -> None:
         """Guard a role MCP tool so it succeeds only during the step that requested it."""
@@ -770,29 +1047,29 @@ class BaseAgent:
     # Agent lifecycle transitions (`set_state`, `reset_conversation`, `close`)
     # ------------------------------------------------------------------
 
+    @property
+    def idle_state(self) -> AgentState:
+        """Return post-turn resting state (`READY` for always-on Coordinator/entry, `SLEEPING` for workers)."""
+        if self.role_name == "Coordinator" or self.agent_runtime.is_entry_pane:
+            return AgentState.READY
+        return AgentState.SLEEPING
+
     async def set_state(self, state: AgentState) -> None:
         """Transition `self.state` and update the agent's status badge in the terminal sidebar."""
         if self.state != state:
             self.state = state
             self.base_workflow.publish_agent_states()
-            await self.agent_runtime.publish_agent_state_to_pane(state.value)
+            await self.agent_runtime.publish_agent_state_to_pane(
+                self.base_workflow.effective_sidebar_state(self)
+            )
 
     def promote_paused_entry_state(self) -> None:
         """Promote a standby `PAUSED` entry agent to `READY` when its interactive CLI wakes."""
         if self.state == AgentState.PAUSED:
             self.state = AgentState.READY
             self.base_workflow.publish_agent_states()
-
-    def latest_prompt_tokens(self) -> int:
-        """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""
-        from forersi.agent_runtimes.usage import latest_member_prompt_tokens
-
-        return latest_member_prompt_tokens(
-            self.base_workflow.session_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            self.agent_runtime.harness_name,
-        )
+            if self.on_entry_activated is not None:
+                self.on_entry_activated()
 
     async def reset_conversation(self) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
@@ -808,94 +1085,29 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return reset
 
-    async def stash_conversation(self, scope: str) -> bool:
-        """Park this member's active native conversation under `scope` for later in-node resume."""
+    async def refresh_tools_if_needed(self) -> bool:
+        """Reconnect the live CLI in place when `extra_role_tools` changed, preserving conversation history."""
+        if not self.pending_tool_refresh:
+            return False
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
+            or self.agent_runtime.dormant
         ):
             return False
-        stashed = await self.agent_runtime.stash_conversation(scope)
-        if stashed:
-            self.base_workflow.publish_agent_states()
-        return stashed
-
-    async def activate_conversation(self, scope: str) -> bool:
-        """Restore a stashed native conversation for `scope`, rotating cleanly if bloated."""
-        if (
-            self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
-            or self.agent_runtime.closed
-        ):
+        if not self.agent_runtime.has_saved_conversation():
             return False
-        activated = await self.agent_runtime.activate_conversation(scope)
-        if not activated:
-            return False
-        if await self.reset_conversation_if_bloated(
-            max_prompt_tokens=self.CONTINUOUS_CONVERSATION_RESET_TOKENS,
-            continuous=True,
-        ):
-            return False
-        self.base_workflow.publish_agent_states()
-        return True
-
-    def release_stashed_conversation(self, scope: str) -> None:
-        """Release any stashed handle for `scope` while retaining historical transcripts."""
-        if not self.agent_runtime.closed:
-            self.agent_runtime.release_stashed_conversation(scope)
-
-    async def reset_conversation_if_bloated(
-        self,
-        *,
-        max_prompt_tokens: int = DEFAULT_CONVERSATION_RESET_TOKENS,
-        continuous: bool = False,
-    ) -> bool:
-        """Archive and reset this member's native conversation at a clean boundary when bloated.
-
-        Called between completed exploration rounds and drained experiment waves so stale
-        multi-hundred-thousand-token transcripts do not accumulate across independent units of work
-        while preserving `self.inbox` and cumulative session usage. Also rotates cleanly when
-        hot-mounted `extra_role_tools` require native CLI `tools/list` re-discovery.
-        """
-        if (
-            self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
-            or self.agent_runtime.closed
-        ):
-            self.pending_tool_refresh = False
-            return False
-        if self.pending_tool_refresh:
-            reset = await self.reset_conversation()
-            if reset:
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reconnected = await self.agent_runtime.reconnect(initial_state=self.state.value)
+            if reconnected:
                 logger.info(
-                    "{} reset native conversation at clean boundary to refresh hot-mounted MCP tools",
+                    "{} reconnected in place to refresh MCP tools while preserving conversation",
                     self.get_full_name(),
                 )
-            return reset
-        custom_limit = self.base_workflow.role_conversation_reset_tokens(
-            self.role_name, continuous=continuous
-        )
-        effective_limit = (
-            custom_limit
-            if isinstance(custom_limit, int)
-            and not isinstance(custom_limit, bool)
-            and custom_limit > 0
-            else max_prompt_tokens
-        )
-        prompt_tokens = self.latest_prompt_tokens()
-        if prompt_tokens < effective_limit:
-            return False
-        reset = await self.reset_conversation()
-        if reset:
-            logger.info(
-                "{} reset native conversation at clean boundary (prior prompt={} tokens, limit={})",
-                self.get_full_name(),
-                prompt_tokens,
-                effective_limit,
-            )
-        return reset
+            return reconnected
+        return False
 
     async def park_in_place(self) -> None:
         """Retire the agent from active scheduling while keeping its terminal pane open.
@@ -935,16 +1147,21 @@ class BaseAgent:
         self,
         message: str,
         *,
-        sender: "BaseAgent | None" = None,
+        sender: "BaseAgent | str | None" = None,
     ) -> None:
-        """Append a workflow or Watchdog escalation notice without interrupting an active turn."""
+        """Append a workflow or teammate notice without interrupting an active turn."""
+        sender_label = (
+            "workflow"
+            if sender is None
+            else (sender if isinstance(sender, str) else sender.get_full_name())
+        )
         self.inbox.append(
             {
-                "sender": "workflow" if sender is None else sender.get_full_name(),
+                "sender": sender_label,
                 "message": message,
             }
         )
-        self.on_inbox_message(sender=sender)
+        self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
         """Hook invoked whenever a workflow or escalation notice is queued in `self.inbox`."""
@@ -993,6 +1210,7 @@ class BaseAgent:
         async def observed(*args: object, **kwargs: object) -> dict[str, object]:
             # Bind to the step active when the call began so late completions never leak across steps.
             step_tool_calls = self.active_step_calls
+            self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
             try:
                 result = await tool(*args, **kwargs)
             except ToolError as error:
@@ -1082,13 +1300,15 @@ def classify_turn_error(
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
     Error taxonomy:
-      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity or auth (`401`/`402`),
-         excluding per-minute/per-second burst rate limits.
+      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
+         invalid API key, excluding per-minute/per-second burst rate limits.
       2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
          or explicit invalid/unknown model error before `model_verified` is established.
-      3. `AgentTransientTurnError` (`5.0s` base): upstream `404 Requested entity was not found`,
-         `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
+      3. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
+         switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
+         not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst
+         `RESOURCE_EXHAUSTED`.
       4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
     if isinstance(error, AgentQuotaExhaustedError):
@@ -1102,19 +1322,25 @@ def classify_turn_error(
     )
     if is_quota_phrase:
         return (
-            AgentQuotaExhaustedError(f"Model quota or billing limit reached on {agent_label}: {detail}"),
+            AgentQuotaExhaustedError(
+                f"Model quota or billing limit reached on {agent_label}: {detail}"
+            ),
             0.0,
         )
-    if AUTH_EXPIRED_RE.search(detail):
+    if INVALID_API_KEY_RE.search(detail):
         return (
-            AgentQuotaExhaustedError(f"Authentication expired or rejected on {agent_label}: {detail}"),
+            AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
     if NON_RETRYABLE_TURN_RE.search(detail) or (
         not model_verified and INVALID_MODEL_RE.search(detail)
     ):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
-    base_delay = 5.0 if UPSTREAM_TRANSIENT_RE.search(detail) else 2.0
+    base_delay = (
+        5.0
+        if (UPSTREAM_TRANSIENT_RE.search(detail) or SESSION_AUTH_EXPIRED_RE.search(detail))
+        else 2.0
+    )
     return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
 
 
@@ -1178,7 +1404,8 @@ async def list_team_members(
     """List live team members, their roles, active steps/nodes, CLI harnesses, and native session IDs.
 
     Filter large teams with `role`, `workgroup`, or `node_id` (capped at `limit`, up to 500);
-    use `native_session_id` with native CLI peer messaging when supported, or `include_retired=true` for parked members.
+    pass `include_retired=true` to include parked members, and use `send_team_message` for
+    cross-harness team coordination across `global`, `workgroup`, or `member` scopes.
     """
     matched = caller.base_workflow.list_team_members(
         caller=caller,
@@ -1193,3 +1420,34 @@ async def list_team_members(
         "truncated": len(matched) > cap,
         "members": matched[:cap],
     }
+
+
+async def send_team_message(
+    scope: SharedVisibilityScope,
+    message: str,
+    target: str | None = None,
+    urgent: bool = False,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """Send a high-signal technical note to teammates with scoped visibility (`global`, `workgroup`, or `member`).
+
+    Scopes:
+      - `scope="workgroup"`: visible to same-group teammates (defaults to your own workgroup when `target` is omitted; persisted to `shared/messages/workgroups/<workgroup>.md`).
+      - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
+      - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
+
+    Keep every message effortless for human operators and teammates to scan in seconds: write in the natural language of the user's task, lead with a 1-sentence plain-language takeaway (what changed or was proven and who can use it), follow with at most 3–4 short bullets carrying key numbers or `shared/` paths, put lengthy tables or runbooks in `shared/` files rather than pasting walls of text into message channels, leave `urgent=False` unless running recipients must act mid-turn, and never send conversational acknowledgments.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    try:
+        return await caller.base_workflow.send_team_message(
+            sender=caller,
+            scope=scope,
+            message=message,
+            target=target,
+            urgent=urgent,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error

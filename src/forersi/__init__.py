@@ -26,12 +26,6 @@ if TYPE_CHECKING:
         ReasoningEffort,
         WorkflowConfig,
     )
-    from forersi.rsi_workflows.default.preflight import (
-        preflight_workflow_directory,
-    )
-    from forersi.rsi_workflows.default.workflow import DefaultRsiWorkflow
-    from forersi.task_workflows.default.workflow import DefaultWorkflow
-    from forersi.task_workflows.inference.workflow import InferenceWorkflow
     from forersi.workflow_runtimes.agent_scheduler import (
         AgentAllocation,
         AgentScheduler,
@@ -49,18 +43,36 @@ if TYPE_CHECKING:
         KnowledgeEntry,
         KnowledgeKind,
         knowledge_template_path,
-        record_knowledge_entry,
-        remove_knowledge_entry,
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
+        LeadCheckerPoolWorkflow,
+    )
     from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.run_state import WorkflowState
-    from forersi.workflow_runtimes.trajectory_digest import (
-        build_trajectory_digest,
-        inspect_session_trajectories,
+    from forersi.workflow_runtimes.shared_docs import (
+        SharedDocEntry,
+        SharedDocs,
+        SharedVisibilityScope,
+    )
+    from forersi.workflow_runtimes.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
+    )
+    from forersi.workflow_runtimes.task_pool_workflow import (
+        BaseCoordinatorAgent,
+        TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
+    from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+    from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+    from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
@@ -70,36 +82,44 @@ LAZY_EXPORTS = {
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
-    "DefaultRsiWorkflow": "forersi.rsi_workflows.default.workflow:DefaultRsiWorkflow",
-    "DefaultWorkflow": "forersi.task_workflows.default.workflow:DefaultWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
-    "InferenceWorkflow": "forersi.task_workflows.inference.workflow:InferenceWorkflow",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
+    "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
+    "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
     "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
+    "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
+    "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
+    "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
+    "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
+    "SidecarKnowledgeWorkflow": "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow",
+    "SidecarWatchdogWorkflow": "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
+    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
+    "TaskDefaultWorkflow": "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
+    "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
+    "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
-    "build_trajectory_digest": "forersi.workflow_runtimes.trajectory_digest:build_trajectory_digest",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
-    "inspect_session_trajectories": "forersi.workflow_runtimes.trajectory_digest:inspect_session_trajectories",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
     "load_workflow_class_from_directory": "forersi.workflow_runtimes.loader:load_workflow_class_from_directory",
-    "preflight_workflow_directory": "forersi.rsi_workflows.default.preflight:preflight_workflow_directory",
-    "record_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:record_knowledge_entry",
     "register_agent_tool": "forersi.agent_runtimes.tool_mcp:register_agent_tool",
-    "remove_knowledge_entry": "forersi.workflow_runtimes.knowledge_base:remove_knowledge_entry",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
 }
@@ -112,36 +132,44 @@ __all__ = [
     "AgentState",
     "AgentTool",
     "BaseAgent",
+    "BaseCoordinatorAgent",
     "BaseWorkflow",
-    "DefaultRsiWorkflow",
-    "DefaultWorkflow",
     "ExpectedToolCalls",
+    "ForersiMaintainWorkflow",
     "InboxMessage",
-    "InferenceWorkflow",
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
+    "LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow",
     "MemberUsage",
     "ModelPricing",
     "PricingTier",
     "Quota",
     "ReasoningEffort",
+    "RsiDefaultWorkflow",
     "SessionUsageSummary",
     "SharedCache",
+    "SharedDocEntry",
+    "SharedDocs",
+    "SharedVisibilityScope",
+    "SidecarCheckerWorkflow",
+    "SidecarKnowledgeWorkflow",
+    "SidecarWatchdogWorkflow",
+    "SubworkflowBinding",
+    "SubworkflowResult",
+    "TaskDefaultWorkflow",
+    "TaskInferenceWorkflow",
+    "TaskPoolWorkflow",
     "TokenUsage",
     "WorkflowConfig",
     "WorkflowState",
     "Workgroup",
     "Workgroups",
-    "build_trajectory_digest",
     "collect_session_usage",
-    "inspect_session_trajectories",
     "knowledge_template_path",
     "load_workflow_class_from_directory",
-    "preflight_workflow_directory",
-    "record_knowledge_entry",
     "register_agent_tool",
-    "remove_knowledge_entry",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]
@@ -158,4 +186,5 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
+    """Return sorted module attributes including all lazy SDK exports."""
     return sorted([*globals(), *LAZY_EXPORTS])

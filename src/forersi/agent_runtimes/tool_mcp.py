@@ -8,8 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import (
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from dataclasses import dataclass, field
 from functools import cache, partial, update_wrapper
 from inspect import signature
@@ -32,7 +36,10 @@ class AgentTool(Protocol):
 
     __name__: str
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Awaitable[Any]: ...
+    def __call__(self, *args: Any, **kwargs: Any) -> Awaitable[Any]:
+        """Invoke the bound async MCP tool handler."""
+        ...
+
 
 __all__ = [
     "AgentTool",
@@ -71,7 +78,7 @@ class ToolMcpHost:
         self.host_lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def serve(self) -> AsyncIterator[None]:
+    async def serve(self) -> AsyncGenerator[None]:
         """Run the background `anyio.TaskGroup` owning the loopback Uvicorn server and routes.
 
         Entered by `WorkflowRunner.run()` around `workflow.run()`. Cancels all active routes and
@@ -120,7 +127,8 @@ class ToolMcpHost:
                 endpoint = self.tool_endpoints.get(server)
                 if endpoint is not None:
                     endpoint.stop_event.set()
-                    await endpoint.closed_event.wait()
+            if endpoint is not None:
+                await endpoint.closed_event.wait()
 
     def has_listed_tools(self, server: MCPServer) -> bool:
         """Return whether a native MCP client has completed `tools/list` on `server`."""
@@ -165,23 +173,25 @@ class ToolMcpHost:
             ),
         )
         try:
-            async with server.session_manager.run():
-                self.mcp_router.routes.append(route)
-                self.tool_endpoints[server] = endpoint
-                try:
-                    if address_file is not None:
-                        write_private_text(address_file, endpoint.url)
-                    task_status.started(endpoint.url)
-                    await endpoint.stop_event.wait()
-                finally:
-                    self.mcp_router.routes.remove(route)
-                    del self.tool_endpoints[server]
-                    if address_file is not None:
-                        try:
-                            if address_file.read_text(encoding="utf-8") == endpoint.url:
-                                address_file.unlink()
-                        except FileNotFoundError:
-                            pass
+            with anyio.CancelScope() as session_scope:
+                async with server.session_manager.run():
+                    self.mcp_router.routes.append(route)
+                    self.tool_endpoints[server] = endpoint
+                    try:
+                        if address_file is not None:
+                            write_private_text(address_file, endpoint.url)
+                        task_status.started(endpoint.url)
+                        await endpoint.stop_event.wait()
+                    finally:
+                        self.mcp_router.routes.remove(route)
+                        del self.tool_endpoints[server]
+                        if address_file is not None:
+                            try:
+                                if address_file.read_text(encoding="utf-8") == endpoint.url:
+                                    address_file.unlink()
+                            except FileNotFoundError:
+                                pass
+                        session_scope.cancel()
         finally:
             endpoint.closed_event.set()
 
@@ -200,13 +210,30 @@ def register_agent_tool(
     registered_tool: Any = partial(tool, **dependencies)
     update_wrapper(registered_tool, tool)
     public = signature(tool)
+    tool_globals = getattr(tool, "__globals__", None)
+    exposed_parameters = []
+    resolved_annotations: dict[str, Any] = {}
+    for parameter in public.parameters.values():
+        if parameter.name in dependencies:
+            continue
+        ann = parameter.annotation
+        if isinstance(ann, str) and isinstance(tool_globals, dict):
+            with suppress(Exception):
+                ann = eval(ann, tool_globals)
+        exposed_parameters.append(parameter.replace(annotation=ann))
+        if ann is not public.empty:
+            resolved_annotations[parameter.name] = ann
+    return_ann = public.return_annotation
+    if isinstance(return_ann, str) and isinstance(tool_globals, dict):
+        with suppress(Exception):
+            return_ann = eval(return_ann, tool_globals)
+    if return_ann is not public.empty:
+        resolved_annotations["return"] = return_ann
     registered_tool.__signature__ = public.replace(
-        parameters=[
-            parameter
-            for parameter in public.parameters.values()
-            if parameter.name not in dependencies
-        ]
+        parameters=exposed_parameters,
+        return_annotation=return_ann,
     )
+    registered_tool.__annotations__ = resolved_annotations
     return cast(AgentTool, registered_tool)
 
 
@@ -306,7 +333,9 @@ def is_tools_list_payload(raw_body: bytes) -> bool:
     if isinstance(parsed, dict):
         return parsed.get("method") == "tools/list"
     if isinstance(parsed, list):
-        return any(isinstance(entry, dict) and entry.get("method") == "tools/list" for entry in parsed)
+        return any(
+            isinstance(entry, dict) and entry.get("method") == "tools/list" for entry in parsed
+        )
     return False
 
 
@@ -347,14 +376,23 @@ def local_mcp_server_class() -> type:
                 raise RuntimeError("The MCP loopback server was not initialized before startup.")
             self.ready_status.started(self.server_origin)
 
-        def capture_signals(self) -> AbstractContextManager[None]:
+        @contextmanager
+        def capture_signals(self) -> Generator[None]:
             """Disable Uvicorn's signal handlers so `SIGINT`/`SIGTERM` stay with the workflow host."""
-            return nullcontext()
+            yield
 
     return LocalMcpServer
 
 
-def create_local_mcp_server(router: Router) -> object:
+class LoopbackListener(Protocol):
+    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
+
+    async def listen(self, *, task_status: TaskStatus[str]) -> None:
+        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
+        ...
+
+
+def create_local_mcp_server(router: Router) -> LoopbackListener:
     """Create a loopback `LocalMcpServer` bound to `router`, importing `uvicorn` lazily."""
     import uvicorn
 

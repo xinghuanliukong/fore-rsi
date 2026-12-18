@@ -15,6 +15,12 @@ from forersi.config import Config
 from forersi.sessions.manager import get_workflow_session_directory
 from forersi.utils.terminal import ensure_terminal_pane
 
+__all__ = [
+    "RESUMABLE_STATES",
+    "ensure_work_progress_pane",
+    "run_embedded_page",
+]
+
 RESUMABLE_STATES = frozenset({"stopped", "completed", "failed", "interrupted"})
 
 
@@ -37,9 +43,12 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     has_task_stop = task_stop is not None
     can_resume = state in RESUMABLE_STATES
     can_pause = state == "running" and not has_task_stop
-    can_finish = (
-        task_stop is None or task_stop.is_budget_limit
-    ) and state in {"running", "stopped", "failed", "interrupted"}
+    can_finish = (task_stop is None or task_stop.is_budget_limit) and state in {
+        "running",
+        "stopped",
+        "failed",
+        "interrupted",
+    }
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,
@@ -86,7 +95,7 @@ def run_embedded_page() -> None:
                 session_name,
             )
             break
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("Work progress viewer crashed; restarting in place.")
             time.sleep(1.0)
             if entry_path is not None and entry_path.is_file() and zipfile.is_zipfile(entry_path):

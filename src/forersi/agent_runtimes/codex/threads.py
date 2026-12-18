@@ -5,7 +5,7 @@
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +21,6 @@ __all__ = [
     "member_thread_id",
     "open_thread_index",
     "register_subagent_thread",
-    "restore_member_thread",
 ]
 
 EXPECTED_THREAD_COLUMNS = frozenset(
@@ -59,7 +58,7 @@ class CodexThread:
                     self.log_dir,
                 ),
             )
-            write_private_text(record, self.id + "\n")
+        write_private_text(record, self.id + "\n")
 
     def record_files(self) -> tuple[Path, ...]:
         """Locate all rollout files for `self.id` across active, archived, and compressed stores.
@@ -71,6 +70,7 @@ class CodexThread:
         pattern = f"rollout-*-{self.id}*.jsonl*"
         candidates = {
             self.rollout,
+            *(self.home / "sessions").glob(pattern),
             *(self.home / "sessions").glob(f"*/*/*/{pattern}"),
             *(self.home / "archived_sessions").glob(pattern),
         }
@@ -102,9 +102,7 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     registered = row[0] if row else None
     saved = record.read_text(encoding="utf-8").strip() if record.is_file() else None
     if saved != registered:
-        raise ValueError(
-            f"Codex member binding does not match the registered workflow: {record}"
-        )
+        raise ValueError(f"Codex member binding does not match the registered workflow: {record}")
     return registered
 
 
@@ -131,55 +129,6 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
             (str(workflow), record.name),
         )
     record.unlink(missing_ok=True)
-    return True
-
-
-def restore_member_thread(workflow: Path, record: Path, thread_id: str) -> bool:
-    """Re-activate an archived `thread_id` owned by `(workflow, record.name)` into `codex_threads`."""
-    clean_id = thread_id.strip()
-    if not clean_id:
-        return False
-    with open_thread_index() as index:
-        target = index.execute(
-            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
-            "WHERE workflow = ? AND member = ? AND thread_id = ?",
-            (str(workflow), record.name, clean_id),
-        ).fetchone()
-        if target is None:
-            current = index.execute(
-                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-                "WHERE workflow = ? AND member = ? AND thread_id = ?",
-                (str(workflow), record.name, clean_id),
-            ).fetchone()
-            if current is None:
-                return False
-            write_private_text(record, clean_id + "\n")
-            return True
-        active = index.execute(
-            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-            "WHERE workflow = ? AND member = ?",
-            (str(workflow), record.name),
-        ).fetchone()
-        if active is not None:
-            a_id, a_home, a_sqlite, a_log = active
-            index.execute(
-                "INSERT OR IGNORE INTO codex_thread_history "
-                "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (str(workflow), record.name, a_id, a_home, a_sqlite, a_log),
-            )
-            index.execute(
-                "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
-                (str(workflow), record.name),
-            )
-        t_id, t_home, t_sqlite, t_log = target
-        index.execute(
-            "INSERT INTO codex_threads "
-            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (str(workflow), record.name, t_id, t_home, t_sqlite, t_log),
-        )
-        write_private_text(record, t_id + "\n")
     return True
 
 
@@ -210,22 +159,21 @@ def register_subagent_thread(
 
 
 def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return all historical and active rollout files owned directly by `(workflow, record)`."""
+    """Return all historical, scoped, and active rollout files owned by `(workflow, record)`."""
+    canonical_stem = record.name.split(".", 1)[0]
+    exact_member = f"{canonical_stem}.id"
+    scoped_pattern = f"{canonical_stem}.scope-%.id"
     with open_thread_index() as index:
         history_rows = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
-            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
-            (str(workflow), record.name),
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
-        active_row = (
-            index.execute(
-                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-                "WHERE workflow = ? AND member = ?",
-                (str(workflow), record.name),
-            ).fetchone()
-            if record.is_file()
-            else None
-        )
+        active_rows = index.execute(
+            "SELECT member, thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
+        ).fetchall()
     files: list[Path] = []
     for thread_id, codex_home, sqlite_home, log_dir in history_rows:
         home = Path(codex_home)
@@ -238,9 +186,9 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
         ).record_files():
             if path not in files:
                 files.append(path)
-    if active_row is not None:
-        thread_id, codex_home, sqlite_home, log_dir = active_row
-        if record.is_file() and record.read_text(encoding="utf-8").strip() == thread_id:
+    for member_col, thread_id, codex_home, sqlite_home, log_dir in active_rows:
+        id_candidate = record.parent / str(member_col)
+        if id_candidate.is_file() and id_candidate.read_text(encoding="utf-8").strip() == thread_id:
             home = Path(codex_home)
             for path in CodexThread(
                 id=thread_id,
@@ -255,12 +203,15 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
 
 
 def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return native child subagent rollout files recorded under `(workflow, record.name)`."""
+    """Return native child subagent rollout files recorded under `(workflow, record)`."""
+    canonical_stem = record.name.split(".", 1)[0]
+    exact_member = f"{canonical_stem}.id"
+    scoped_pattern = f"{canonical_stem}.scope-%.id"
     with open_thread_index() as index:
         subagent_rows = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_subagent_threads "
-            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
-            (str(workflow), record.name),
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
     files: list[Path] = []
     for thread_id, codex_home, sqlite_home, log_dir in subagent_rows:
@@ -277,36 +228,47 @@ def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
     return tuple(files)
 
 
+INITIALIZED_CODEX_THREAD_INDEXES: set[Path] = set()
+
+
 @contextmanager
-def open_thread_index() -> Iterator[sqlite3.Connection]:
+def open_thread_index() -> Generator[sqlite3.Connection]:
     """Open a SQLite transaction on `codex_threads` inside the user's ForeRSI session index.
 
     Keeping thread ownership in `Config.SESSION_INDEX_PATH` rather than inside the project's
     `cache/` directory prevents untrusted files in `cache/` from steering `forersi delete` into
     deleting unrelated Codex conversations.
     """
+    from forersi.sessions.manager import session_index_path
+
+    resolved_index = session_index_path().resolve()
+    needs_init = (
+        resolved_index not in INITIALIZED_CODEX_THREAD_INDEXES or not resolved_index.is_file()
+    )
     with open_session_index() as index:
-        index.execute(
-            "CREATE TABLE IF NOT EXISTS codex_threads ("
-            "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
-            "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT, "
-            "PRIMARY KEY (workflow, member))"
-        )
-        index.execute(
-            "CREATE TABLE IF NOT EXISTS codex_thread_history ("
-            "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
-            "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
-        )
-        index.execute(
-            "CREATE TABLE IF NOT EXISTS codex_subagent_threads ("
-            "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
-            "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
-        )
-        for table in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
-            columns = {row[1] for row in index.execute(f"PRAGMA table_info({table})")}
-            if columns != EXPECTED_THREAD_COLUMNS:
-                raise RuntimeError(
-                    f"Codex thread table {table!r} in ForeRSI's session index uses an "
-                    "incompatible schema; remove the outdated index database and retry."
-                )
+        if needs_init:
+            index.execute(
+                "CREATE TABLE IF NOT EXISTS codex_threads ("
+                "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
+                "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT, "
+                "PRIMARY KEY (workflow, member))"
+            )
+            index.execute(
+                "CREATE TABLE IF NOT EXISTS codex_thread_history ("
+                "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
+                "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
+            )
+            index.execute(
+                "CREATE TABLE IF NOT EXISTS codex_subagent_threads ("
+                "workflow TEXT NOT NULL, member TEXT NOT NULL, thread_id TEXT UNIQUE NOT NULL, "
+                "codex_home TEXT NOT NULL, sqlite_home TEXT NOT NULL, log_dir TEXT)"
+            )
+            for table in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
+                columns = {row[1] for row in index.execute(f"PRAGMA table_info({table})")}
+                if columns != EXPECTED_THREAD_COLUMNS:
+                    raise RuntimeError(
+                        f"Codex thread table {table!r} in ForeRSI's session index uses an "
+                        "incompatible schema; remove the outdated index database and retry."
+                    )
+            INITIALIZED_CODEX_THREAD_INDEXES.add(resolved_index)
         yield index

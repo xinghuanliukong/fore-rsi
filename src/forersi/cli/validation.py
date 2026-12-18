@@ -9,20 +9,28 @@ from pathlib import Path
 
 from forersi.config import Config
 
-NEW_SESSION_ONLY_OPTIONS = frozenset({
-    "--task",
-    "--harness",
-    "--reference",
-})
+NEW_SESSION_ONLY_OPTIONS = frozenset(
+    {
+        "--task",
+        "--harness",
+        "--reference",
+    }
+)
 
-RESUME_OVERRIDE_OPTIONS = frozenset({
-    "--workflow",
-    "--cache-dir",
-    "--model",
-    "--effort",
-    "--max-attempts",
-    "--max-rounds-without-progress",
-})
+RESUME_OVERRIDE_OPTIONS = frozenset(
+    {
+        "--workflow",
+        "--cache-dir",
+        "--model",
+        "--effort",
+        "--max-attempts",
+        "--max-rounds-without-progress",
+        "--elastic-slots",
+        "--no-elastic-slots",
+        "--auto-resume-on-quota-reset",
+        "--no-auto-resume-on-quota-reset",
+    }
+)
 
 RUN_ONLY_OPTIONS = NEW_SESSION_ONLY_OPTIONS | RESUME_OVERRIDE_OPTIONS
 
@@ -52,20 +60,48 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         print(f"forersi: resume does not accept {options_list}.", file=sys.stderr)
         raise SystemExit(2)
     if config.session_action not in (None, "run", "resume") and (
-        run_options or "--detach" in supplied_options
+        (run_options - {"--cache-dir"} if config.session_action == "import" else run_options)
+        or "--detach" in supplied_options
     ):
-        rejected = sorted(run_options | ({"--detach"} & supplied_options))
+        allowed_extra = {"--cache-dir"} if config.session_action == "import" else set()
+        rejected = sorted((run_options - allowed_extra) | ({"--detach"} & supplied_options))
         options_list = ", ".join(rejected)
         print(f"forersi: {config.session_action} does not accept {options_list}.", file=sys.stderr)
+        raise SystemExit(2)
+    if "--archive" in supplied_options and config.session_action not in {"export", "import"}:
+        print("forersi: --archive is only valid with 'export' or 'import'.", file=sys.stderr)
         raise SystemExit(2)
 
     if config.session_action == "list" and config.session is not None:
         print("forersi: list does not accept --session.", file=sys.stderr)
         raise SystemExit(2)
 
-    if config.session_action in {"stop", "delete"} and config.session is None:
+    if config.session_action in {"stop", "delete", "export"} and config.session is None:
         print(f"forersi: {config.session_action} requires --session NAME.", file=sys.stderr)
         raise SystemExit(2)
+    if config.session_action == "import" and config.archive is None:
+        print("forersi: import requires --archive PATH.", file=sys.stderr)
+        raise SystemExit(2)
+
+    if config.ssh is not None:
+        cleaned_ssh = config.ssh.strip()
+        if not cleaned_ssh or cleaned_ssh.startswith("-"):
+            print("forersi: --ssh requires a valid host target.", file=sys.stderr)
+            raise SystemExit(2)
+        config.ssh = cleaned_ssh
+        if config.session_action in {"run", "delete", "export", "import"}:
+            print(
+                f"forersi: {config.session_action} does not accept --ssh.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if run_options:
+            options_list = ", ".join(sorted(run_options))
+            print(f"forersi: --ssh does not accept {options_list}.", file=sys.stderr)
+            raise SystemExit(2)
+        if config.detach and config.session_action != "resume":
+            print("forersi: --ssh only accepts --detach with 'resume'.", file=sys.stderr)
+            raise SystemExit(2)
 
     if config.session is not None and (
         config.session in {"", ".", ".."} or Path(config.session).name != config.session

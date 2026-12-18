@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
@@ -21,7 +23,7 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
@@ -37,7 +39,15 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from forersi.workflow_runtimes.quota_recovery import (
+    AUTH_STOP_KEYWORDS,
+    QUOTA_RESET_ETA_RE,
+    ROLLING_QUOTA_KEYWORDS,
+    compact_reset_eta,
+    parse_quota_stop_actor_and_model,
+)
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
@@ -51,14 +61,19 @@ from . import (
     group_measurements,
     improvement_percent,
 )
+from .chart_layout import build_chart_session_meta
 from .frontier_brief import write_frontier_brief
 from .progress_charts import (
-    ChartSessionMeta,
     render_alternate_axis_charts,
     render_progress_charts,
 )
 
-__all__ = ["write_task_report"]
+__all__ = [
+    "comparison_asset_stems",
+    "format_report_metric_value",
+    "format_report_outcome",
+    "write_task_report",
+]
 
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
@@ -83,10 +98,11 @@ def write_task_report(
     outcome: str | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
+    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
 
-    Called serialized by `DefaultWorkflow` whenever exploration state, measurements, or task
+    Called serialized by `TaskDefaultWorkflow` whenever exploration state, measurements, or task
     completion changes. Returns the published `report.md` path.
 
     Atomic staging & publication flow:
@@ -94,7 +110,7 @@ def write_task_report(
             --> [groups] open TemporaryDirectory inside `report_assets/`
                 --> render_comparisons(): write PNG charts
             --> render Jinja template `task_report.md.j2` in memory
-            --> os.replace() every staged PNG into `report_assets/` (same filesystem)
+            --> replace_path() every staged PNG into `report_assets/` (same filesystem)
             --> write_private_text(`report.md`) & `write_frontier_brief()`
     """
     directory = pool.directory.parent
@@ -110,7 +126,7 @@ def write_task_report(
     groups = comparable_groups(items, groups)
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
-    explorations = []
+    explorations: list[dict[str, object]] = []
     for item in items:
         exploration_id = item.exploration_id
         assert exploration_id is not None  # Pool snapshots only expose registered items.
@@ -155,9 +171,7 @@ def write_task_report(
             }
         )
 
-    is_evolving = outcome is None or any(
-        item.status in ACTIVE_EXPLORATION_STATUSES for item in items
-    )
+    is_evolving = outcome is None
     baseline_name = (
         items[baseline_index].name
         if baseline_index is not None and 0 <= baseline_index < len(items)
@@ -171,13 +185,14 @@ def write_task_report(
         items=items,
         usage=usage,
         knowledge_base=resolved_kb,
+        selecting_focuses=selecting_focuses,
     )
 
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
     if needs_assets:
         assets_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Stage temporary assets inside `assets_directory` so `Path.replace` stays on one filesystem
+    # Stage temporary assets inside `assets_directory` so `replace_path` stays on one filesystem
     # and never leaves partial files or broken Markdown image links if rendering fails.
     with (
         TemporaryDirectory(prefix=".task-report-", dir=assets_directory)
@@ -190,11 +205,13 @@ def write_task_report(
                 staging,
                 groups,
                 baseline_index,
+                items=items,
                 is_zh=is_zh,
                 is_evolving=is_evolving,
                 total_explorations=len(items),
                 usage=usage,
                 baseline_name=baseline_name,
+                reference_landmarks=read_reference_landmarks(directory),
             )
             if staging is not None and groups
             else []
@@ -227,7 +244,7 @@ def write_task_report(
             {
                 "goal": goal.strip(),
                 "is_zh": is_zh,
-                "outcome": outcome,
+                "outcome": format_report_outcome(outcome, is_zh=is_zh),
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
                 "efficiency_cost": efficiency_cost,
@@ -243,17 +260,31 @@ def write_task_report(
         if staging is not None:
             for asset in staging.iterdir():
                 active_files.add(asset.name)
-                asset.replace(assets_directory / asset.name)
+                replace_path(asset, assets_directory / asset.name)
         write_private_text(report_path, contents.rstrip() + "\n")
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (
                     existing.is_file()
-                    and existing.suffix == ".png"
+                    and existing.suffix in {".png", ".svg"}
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)
     return report_path
+
+
+def comparison_asset_stems(
+    keys: Sequence[ComparisonKey],
+) -> dict[ComparisonKey, str]:
+    """Map sorted `ComparisonKey`s to deterministic collision-free `report_assets/` filename stems."""
+    stems: dict[ComparisonKey, str] = {}
+    slugs: Counter[str] = Counter()
+    for key in sorted(keys):
+        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
+        slugs[slug] += 1
+        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
+        stems[key] = f"{slug}{suffix}"
+    return stems
 
 
 def render_comparisons(
@@ -261,11 +292,13 @@ def render_comparisons(
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
     *,
+    items: Sequence[ExplorationItem] = (),
     is_zh: bool = False,
     is_evolving: bool = False,
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
+    reference_landmarks: Sequence[tuple[str, str, str, float]] = (),
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG charts and template context dicts into `staging`.
 
@@ -273,28 +306,43 @@ def render_comparisons(
     collisions deterministically (`--2`, `--3`, ...) in sorted key order.
     """
     sections: list[dict[str, object]] = []
-    slugs: Counter[str] = Counter()
+    stems_by_key = comparison_asset_stems(list(groups))
+    base_meta = build_chart_session_meta(
+        condition="",
+        metric="",
+        unit="",
+        is_zh=is_zh,
+        is_evolving=is_evolving,
+        items=items,
+        usage=usage,
+        baseline_name=baseline_name,
+        include_stage_history=True,
+    )
+    if total_explorations > base_meta.total_explorations:
+        base_meta = replace(base_meta, total_explorations=total_explorations)
     for key, observations in sorted(groups.items()):
         condition, metric, unit, direction = key
-        objective = "Higher is better" if direction == "higher" else "Lower is better"
+        objective = (
+            ("越高越好" if direction == "higher" else "越低越好")
+            if is_zh
+            else ("Higher is better" if direction == "higher" else "Lower is better")
+        )
         title = f"{condition} · {metric} ({unit})"
-        slug = re.sub(r"[^a-z0-9]+", "-", "-".join(key).lower()).strip("-")[:80].rstrip("-")
-        slugs[slug] += 1
-        suffix = f"--{slugs[slug]}" if slugs[slug] > 1 else ""
-        stem = f"{slug}{suffix}"
+        stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
-        chart_meta = ChartSessionMeta(
+        matched_refs = tuple(
+            (lbl, val)
+            for ref_cond, ref_metric, lbl, val in reference_landmarks
+            if ref_cond == condition and ref_metric == metric
+        )
+        chart_meta = replace(
+            base_meta,
             condition=condition,
             metric=metric,
             unit=unit,
-            is_zh=is_zh,
-            is_evolving=is_evolving,
-            total_explorations=total_explorations,
-            total_turns=usage.total.turns if usage is not None else 0,
-            active_seconds=usage.active_seconds if usage is not None else None,
-            baseline_name=baseline_name,
+            reference_lines=matched_refs,
         )
         milestones, search = render_progress_charts(
             staging,
@@ -329,13 +377,18 @@ def render_comparisons(
             )
             results[row.exploration_id] = {
                 "measurement": measurement,
-                "improvement": improvement,
-                "improvement_label": (
-                    format_improvement_percent(improvement)
-                    if improvement is not None
+                "formatted_value": (
+                    format_report_metric_value(measurement.value)
+                    if measurement.value is not None
                     else None
                 ),
+                "improvement": improvement,
+                "improvement_label": (
+                    format_improvement_percent(improvement) if improvement is not None else None
+                ),
             }
+        milestones_svg = Path(milestones).with_suffix(".svg").name
+        search_svg = Path(search).with_suffix(".svg").name
         sections.append(
             {
                 "condition": condition,
@@ -344,17 +397,38 @@ def render_comparisons(
                 "objective": objective,
                 "direction": direction,
                 "baseline": baseline_value,
+                "baseline_formatted": (
+                    format_report_metric_value(baseline_value)
+                    if baseline_value is not None
+                    else None
+                ),
                 "baseline_source": baseline_source,
                 "results": results,
                 "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
+                "milestones_svg_url": (REPORT_ASSETS_DIRECTORY / milestones_svg).as_posix(),
                 "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
+                "search_svg_url": (REPORT_ASSETS_DIRECTORY / search_svg).as_posix(),
                 "milestones_time_url": (
                     (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
                     if alt_charts is not None
                     else None
                 ),
+                "milestones_time_svg_url": (
+                    (
+                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[0]).with_suffix(".svg").name
+                    ).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
                 "search_step_url": (
                     (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
+                "search_step_svg_url": (
+                    (
+                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[1]).with_suffix(".svg").name
+                    ).as_posix()
                     if alt_charts is not None
                     else None
                 ),
@@ -388,26 +462,33 @@ def build_metric_progress_rows(
         bsrc = entry.get("baseline_source")
         if bval is not None:
             src_note = f" ({bsrc})" if bsrc and bsrc != "#0" else ""
-            baseline_cell = f"{bval}{src_note}"
+            baseline_cell = f"{format_report_metric_value(bval)}{src_note}"
         else:
             baseline_cell = "—"
 
         best_val = entry.get("best_value")
         best_src = entry.get("best_source")
         best_vs_base = entry.get("best_vs_baseline")
-        settled_since = int(entry.get("settled_since_best") or 0)
+        raw_settled = entry.get("settled_since_best")
+        settled_since = (
+            int(raw_settled)
+            if isinstance(raw_settled, int | float | str) and raw_settled != ""
+            else 0
+        )
         ref_val = entry.get("best_reference_value")
         ref_src = entry.get("best_reference_source")
         ref_vs_base = entry.get("best_reference_vs_baseline")
         ref_suffix = ""
         if ref_val is not None and ref_src is not None:
+            ref_val_str = format_report_metric_value(ref_val)
             ref_delta = f", {ref_vs_base}" if ref_vs_base else ""
             ref_suffix = (
-                f"；快筛待转正 {ref_src}: {ref_val}{ref_delta}"
+                f"；快筛待转正 {ref_src}: {ref_val_str}{ref_delta}"
                 if is_zh
-                else f"; ref {ref_src}: {ref_val}{ref_delta}"
+                else f"; ref {ref_src}: {ref_val_str}{ref_delta}"
             )
         if best_val is not None and best_src is not None:
+            best_val_str = format_report_metric_value(best_val)
             parts = [str(best_src)]
             if best_vs_base:
                 parts.append(str(best_vs_base))
@@ -417,13 +498,14 @@ def build_metric_progress_rows(
                     if is_zh
                     else f"unbeaten for {settled_since} nodes"
                 )
-            best_cell = f"{best_val} ({', '.join(parts)}{ref_suffix})"
+            best_cell = f"{best_val_str} ({', '.join(parts)}{ref_suffix})"
         elif ref_val is not None and ref_src is not None:
+            ref_val_str = format_report_metric_value(ref_val)
             ref_delta = f" ({ref_vs_base})" if ref_vs_base else ""
             best_cell = (
-                f"—（快筛待转正 {ref_src}: {ref_val}{ref_delta}）"
+                f"—（快筛待转正 {ref_src}: {ref_val_str}{ref_delta}）"
                 if is_zh
-                else f"— (ref {ref_src}: {ref_val}{ref_delta})"
+                else f"— (ref {ref_src}: {ref_val_str}{ref_delta})"
             )
         else:
             best_cell = "—"
@@ -458,15 +540,11 @@ def build_condition_tables(
             ),
         )
         measured_ids = {
-            eid
-            for g in ordered
-            for eid in g["results"]  # type: ignore[union-attr]
+            eid for g in ordered if isinstance(res_map := g.get("results"), dict) for eid in res_map
         }
-        rows = [
-            item
-            for item in explorations
-            if item["is_baseline"] or item["id"] in measured_ids
-        ]
+        if not measured_ids:
+            continue
+        rows = [item for item in explorations if item["is_baseline"] or item["id"] in measured_ids]
         chunks = [
             ordered[idx : idx + MAX_REPORT_METRIC_COLUMNS]
             for idx in range(0, len(ordered), MAX_REPORT_METRIC_COLUMNS)
@@ -508,9 +586,7 @@ def build_efficiency_cost_context(
                 else f"Experiment compute: {wall} wall-clock ({unit_dur} device unit-time)"
             )
         else:
-            bullets.append(
-                f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}"
-            )
+            bullets.append(f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}")
 
     tot = usage.total
     if tot.total_tokens > 0:
@@ -594,7 +670,11 @@ def build_efficiency_cost_context(
     if usage.by_node:
         names_by_id = {
             str(entry["id"]): (
-                ("基线" if is_zh else "Baseline")
+                (
+                    str(entry.get("name") or "")
+                    if str(entry.get("name") or "").strip().lower() not in ("", "baseline", "基线")
+                    else ("基线" if is_zh else "Baseline")
+                )
                 if entry.get("is_baseline")
                 else str(entry.get("name") or "")
             )
@@ -651,11 +731,7 @@ def format_report_node_duration(
             exp_lbl = format_seconds(exp_secs)
             return f"{total_lbl}（实验 {exp_lbl}）" if is_zh else f"{total_lbl} (exp {exp_lbl})"
         return total_lbl
-    if (
-        node_duration_seconds == 0
-        and item.started_at_seconds is not None
-        and not item.reused_from
-    ):
+    if node_duration_seconds == 0 and item.started_at_seconds is not None and not item.reused_from:
         return "<1s"
     if item.reused_from:
         return "复用" if is_zh else "Reused"
@@ -715,6 +791,60 @@ def format_knowledge_report_entries(
             }
         )
     return formatted
+
+
+def format_report_metric_value(value: object) -> str:
+    """Format numeric metric values cleanly for human-facing `report.md` tables."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return f"{value:,}"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return str(value)
+        if value == 0.0:
+            return "0"
+        abs_value = abs(value)
+        if abs_value >= 1000.0:
+            return f"{value:,.2f}".rstrip("0").rstrip(".")
+        if abs_value >= 1.0:
+            return f"{value:.4f}".rstrip("0").rstrip(".")
+        return f"{value:.4g}"
+    return str(value)
+
+
+def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
+    """Localize raw English runtime pause/stop messages cleanly inside Chinese `report.md` snapshots."""
+    if outcome is None:
+        return None
+    cleaned = " ".join(outcome.split())
+    if not cleaned or not is_zh or contains_cjk(cleaned):
+        return outcome.strip()
+    lower = cleaned.lower()
+    if "per-harness budget reached" in lower or any(
+        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
+    ):
+        _, model_name = parse_quota_stop_actor_and_model(cleaned)
+        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
+        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
+        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
+        prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
+        return (
+            f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
+        )
+    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
+        return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
+    if "time budget" in lower or "time limit" in lower or "deadline" in lower:
+        return "已达到设定的运行时长上限，会话已保存并暂停。"
+    if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
+        return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
+    if lower.startswith(("paused by user", "paused from ui")):
+        return "已按用户请求暂停，检查点已保存。"
+    if lower.startswith(("stopped by user", "stopped from ui")):
+        return "已手动停止会话。"
+    return f"运行暂停：{cleaned}"
 
 
 def escape_markdown_cell(text: str) -> str:

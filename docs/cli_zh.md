@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI CLI 参考
 
 [English](cli.md) | 简体中文
@@ -7,11 +12,14 @@
 ## 命令语法
 
 ```text
+forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
-forersi [LOGGING_OPTIONS] [--output-dir PATH] list
-forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] [--archive PATH] export --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] [--cache-dir PATH] [--session NAME] import --archive PATH
 forersi -h | --help
 forersi --version
 ```
@@ -30,16 +38,16 @@ forersi --session sglang-throughput
 
 # 显式指定工作流、后端、模型与任务文件新建会话（要求同名会话尚不存在）
 forersi run --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 
 # 新开一轮会话，并将一个或多个历史会话作为只读参考挂载给团队
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-throughput sglang-baseline-exp \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
 - 默认需在交互式终端（TTY）中运行；加 `--detach` 时会在后台启动终端服务和工作流宿主（要求后端已完成非交互式认证），向 `stdout` 打印确认信息后立即返回，便于脚本或外层 `rsi-default` 工作流直接管理内层任务会话。
@@ -122,6 +130,42 @@ forersi delete --session sglang-throughput
 - 只有工作流记录或只有终端记录的半残留会话也能正常清理；若工作流停止失败，命令会报错并保留目录。
 - 不会删除 `--cache-dir` 中的跨会话共享缓存，也不会影响你在 ForeRSI 之外使用的个人 CLI 配置与历史聊天记录。
 
+### `export` 与 `import`
+
+将会话打包为自包含的 `.forersi.tar.gz` 归档包，或在另一台机器上导入并继续运行：
+
+```bash
+# 在机器 A 导出便携归档包（省略 --archive 时默认写出 ./<session>.forersi.tar.gz）
+forersi export --session sglang-throughput --archive sglang-throughput.forersi.tar.gz
+
+# 在机器 B 导入、自动重定位路径并继续运行
+forersi import --archive sglang-throughput.forersi.tar.gz
+forersi resume --session sglang-throughput
+```
+
+- `export` 会在打包前自动将外部任务 Markdown 与外部目录型工作流定义收入 `<session>/runtime/`，并剔除本机锁文件、套接字与临时启停控制标记。
+- `import` 会校验归档路径安全性，解压至 `<output-dir>/<session>/`（可通过 `--session NEW_NAME` 在导入时重命名），自动将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到目标机器，将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本），并写入 `sessions.sqlite3`。
+- 直接用 `rsync` 或 `scp` 将 `<output-dir>/<session>/` 目录复制到新机器时，首次执行 `forersi --session NAME`、`forersi resume --session NAME` 或 `--reference NAME` 也会自动完成上述路径、SQLite 工作区与 Git 元数据重定位（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
+
+### 使用 `--ssh` 本地渲染查看远程服务器会话
+
+工作流在远程服务器上运行时，可在本机通过 `--ssh` 只同步结构化增量数据并在本机原生终端渲染 `Work progress` 界面：
+
+```bash
+# 列出远程服务器上的全部会话
+forersi list --ssh user@gpu-server
+
+# 通过 SSH 增量同步远程会话数据并在本机渲染完整界面
+forersi --ssh user@gpu-server --session sglang-throughput
+
+# 从本机恢复或停止远程会话
+forersi resume --ssh user@gpu-server --detach --session sglang-throughput
+forersi stop --ssh user@gpu-server --session sglang-throughput
+```
+
+- 仅复用单条持久化 `ssh` 标准输入输出通道（无需在服务器开放额外端口或配置后台服务），按需增量同步压缩后的状态记录、`explorations/lineage.sqlite3` 原子在线快照及尾部截断的成员对话记录至本机 `<user-state-dir>/remote_sessions/`。
+- `Work progress` 二维图谱、高清 Matplotlib 图表及历史对话窗格均在本机原生终端本地渲染，同时将本机侧栏触发的 `暂停`、`终止`、`恢复运行`、预算修订与额度重置自动恢复偏好反向同步回远程服务器；关闭本机查看窗口不会中断远程服务器上正在执行的工作流。
+
 ## 参数说明
 
 ### 通用与会话参数
@@ -130,18 +174,20 @@ forersi delete --session sglang-throughput
 | --- | --- | --- |
 | `-h`, `--help` | — | 打印帮助信息并以退出码 `0` 退出 |
 | `--version` | — | 向 `stdout` 输出 `forersi <version>` 并以退出码 `0` 退出 |
-| `--session STR` | `default`（`stop` 与 `delete` 必填，`list` 禁用） | 工作流与终端共用的单层会话名称 |
+| `--session STR` | `default`（`stop`、`delete` 与 `export` 必填，`list` 禁用） | 工作流与终端共用的单层会话名称 |
+| `--ssh HOST` | — | 远程 SSH 主机（`[user@]host` 或 SSH 配置别名），增量同步远程会话数据并在本机渲染界面（支持默认查看、`list`、`resume` 与 `stop`） |
+| `--archive PATH` | `export` 默认 `./<session>.forersi.tar.gz`（`import` 必填） | `forersi export` 导出或 `forersi import` 导入的 `.tar.gz` 会话归档路径 |
 | `--output-dir PATH` | `./outputs` | 会话产物根目录（`<output-dir>/<session>/`）及 `list` 的默认扫描目录。相对路径优先按当前 Git 仓库根目录解析（非 Git 目录按当前工作目录）。会话创建后，该名称在当前用户下固定绑定首次解析出的产物路径 |
-| `--cache-dir PATH` | `./cache` | 跨分支、跨会话复用的共享缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）；删除单个会话时保留 |
-| `--detach` | `false` | 后台启动或恢复终端服务与工作流宿主，不进入前台界面（仅用于新建会话、`run` 和 `resume`；后台恢复已有会话请用 `forersi resume --detach --session NAME`） |
+| `--cache-dir PATH` | `./cache` | 跨分支、跨会话复用的共享缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）；支持新建会话、`resume` 与 `import`，删除单个会话时保留 |
+| `--detach` | `false` | 后台启动或恢复终端服务与工作流宿主，不进入前台界面（仅用于新建会话、`run` 和 `resume`；与 `list`、`stop`、`delete`、`export`、`import` 同传时报错；后台恢复已有会话请用 `forersi resume --detach --session NAME`） |
 
 ### 工作流参数
 
-`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
+`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--elastic-slots`、`--auto-resume-on-quota-reset` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值（`--cache-dir` 亦可用于 `import`）。工作流参数与 `list`、`stop`、`delete`、`export`、`import` 同传时以退出码 `2` 报错。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名（`default`、`inference`、`rsi-default`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后交由入口 Agent 读取执行 |
 | `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定后端的角色默认使用的 CLI 后端（兼容 `antigravity` 别名） |
@@ -149,6 +195,8 @@ forersi delete --session sglang-throughput
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 单步工具提交、方向提议、实现审查与工作组结项审查的最大尝试次数（最小 `1`） |
 | `--max-rounds-without-progress N` | `3` | 分支连续多少轮未取得经确认的实质进展后自动停止（正整数） |
+| `--elastic-slots` | `false` | 允许成员在被动等待下游执行时将角色槽位弹性扩展至 `2 * quota`（也可在任务声明中按团队设置 `agent_team.elastic_slots` 或按单角色设置 `AgentAllocation.elastic_slots`） |
+| `--auto-resume-on-quota-reset` | `false` | 模型达到滚动额度上限暂停后，在预计重置时间到达时自动从断点恢复运行（默认关闭，避免后台自动消耗新重置额度；也可在「账号与预算」弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
 
 ### 日志参数
 
@@ -163,8 +211,8 @@ forersi delete --session sglang-throughput
 | 状态码 | 触发条件 |
 | --- | --- |
 | `0` | 命令正常完成，或 `--help` / `--version` 输出完毕 |
-| `1` | 运行或停机错误、取消登录或目录信任、同名会话锁冲突、`stop`/`delete` 目标不存在，或多个子进程同时失败 |
-| `2` | 参数或校验错误：未知参数、子命令与参数冲突、`--task` 文件不存在、`--workflow` 或 `--harness` 无效、非交互终端未加 `--detach` 打开会话，或对已有会话执行 `run` |
+| `1` | 运行或停机错误、取消登录或目录信任、同名会话锁冲突、`stop`/`delete`/`export` 目标不存在、`import` 归档缺失或重名冲突，或多个子进程同时失败 |
+| `2` | 参数或校验错误：未知参数、子命令与参数冲突、`import` 缺少 `--archive` 或 `export` 缺少 `--session`、`--task` 文件不存在、`--workflow` 或 `--harness` 无效、非交互终端未加 `--detach` 打开会话，或对已有会话执行 `run` |
 | `130` / `128 + N` | 收到 `Ctrl+C`（`SIGINT`，返回 `130`）或系统终止信号 `N` |
 | 子进程退出码 | 单个原生子进程失败时原样返回其退出码 |
 
@@ -195,6 +243,9 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 │   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
+├── subworkflows/
+│   ├── sidecar-checker/
+│   └── sidecar-watchdog/
 ├── watchdog/
 │   ├── published.json
 │   └── <watchdog>-review-<n>.md
@@ -223,14 +274,15 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 
 | 路径 | 内容说明 |
 | --- | --- |
-| `report.md` | 实时更新的任务汇总报告，包含核心指标进展、实测对比表、探索总表与趋势图 |
+| `report.md` | 实时更新的任务汇总报告，包含核心指标进展、实验对比表、探索总表与趋势图 |
 | `report_assets/` | 自动生成的采纳里程碑图与搜索历史图（PNG） |
 | `explorations/lineage.sqlite3` | 探索图节点、测量指标与调度状态 SQLite 数据库；同目录 `frontier_brief.md` 汇总前沿节点、在途分支与合并参考 |
 | `explorations/<id>-<name>/` | 单节点记录目录，含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、`artifacts/`，以及回收退役目录时保存的 `workspace.patch` |
 | `shared/` | 跨工作组共享目录，存放 `target_profile.md`、`experiment_runbook.md`、性能剖析 `profiles/` 与微基准 `benchmarks/` |
 | `workspaces/<id>-<name>/` | 与节点编号一一对应的候选代码工作区或候选工作流目录 |
+| `subworkflows/` | 会话内挂载的伴随子工作流（`sidecar-checker`、`sidecar-watchdog`）与子任务工作流会话目录 |
 | `watchdog/` | `published.json` 顺序索引与历次巡查报告 `<watchdog>-review-<n>.md` |
-| `knowledge_base/` | 会话内沉淀的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
+| `knowledge_base/` | 会话内整理的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
 | `runtime/workflow.json` | 会话元数据、工作流路径、后端、参考会话列表、运行状态及宿主 PID |
 | `runtime/workflow.log` | 后台工作流宿主的 Python 诊断日志 |
 | `runtime/usage.json` | 去重 Token 用量、按成员/角色/模型拆分的估算美元成本、活跃时长与实验算力汇总 |

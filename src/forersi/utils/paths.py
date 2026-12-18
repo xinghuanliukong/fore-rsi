@@ -6,10 +6,23 @@
 import os
 import shutil
 import stat
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+__all__ = [
+    "remove_directory_tree",
+    "replace_path",
+    "resolve_project_path",
+    "stage_runtime_asset",
+    "write_private_bytes",
+    "write_private_text",
+]
+
+WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
 
 def resolve_project_path(path: Path) -> Path:
@@ -34,13 +47,49 @@ def resolve_project_path(path: Path) -> Path:
     return (project_root / path).resolve()
 
 
+def replace_path(source: Path, destination: Path) -> None:
+    """Atomically replace `destination` with `source`, retrying transient Windows sharing locks.
+
+    Called by `write_private_text`, `write_private_bytes`, and runtime, reporting, or session
+    callers that overwrite files read concurrently by sibling processes (such as `Work progress`
+    viewers or Windows file scanners).
+
+    Replacement flow:
+        source.replace(destination)
+            +-- succeeds                          --> return
+            +-- POSIX, type mismatch, or other    --> re-raise immediately
+            +-- Windows WinError 5 / WinError 32  --> bounded backoff sleep --> retry
+                +-- retries exhausted             --> re-raise last OSError
+    """
+    for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
+        try:
+            source.replace(destination)
+            return
+        except OSError as error:
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+                or retry_delay is None
+            ):
+                raise
+            try:
+                is_type_mismatch = stat.S_ISDIR(source.stat().st_mode) != stat.S_ISDIR(
+                    destination.stat().st_mode
+                )
+            except OSError:
+                is_type_mismatch = False
+            if is_type_mismatch:
+                raise
+            time.sleep(retry_delay)
+
+
 def write_private_text(path: Path, text: str, *, newline: str | None = None) -> None:
     """Atomically write UTF-8 `text` to `path` inside a `0700` parent directory.
 
     Used across `agent_runtimes` (`.mcp-url`, `.session`, `.instructions.md`),
     `workflow_runtimes` (`workflow.json`, task/pool/Watchdog files), `reporting` (`report.md`),
     and `config` (`ui-language`). Stages a sibling `NamedTemporaryFile` in `path.parent` before
-    calling `Path.replace` so concurrent readers never observe truncated JSON or capability URLs,
+    calling `replace_path` so concurrent readers never observe truncated JSON or capability URLs,
     and unlinks any leftover staging file on failure. Pass `newline="\n"` for formats that require
     LF on every platform.
     """
@@ -48,15 +97,30 @@ def write_private_text(path: Path, text: str, *, newline: str | None = None) -> 
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline=newline, dir=path.parent, delete_on_close=False
+            mode="w", encoding="utf-8", newline=newline, dir=path.parent, delete=False
         ) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(text)
-            temporary.close()
-            temporary_path.replace(path)
+        replace_path(temporary_path, path)
     finally:
         if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
+
+
+def write_private_bytes(path: Path, data: bytes) -> None:
+    """Atomically write raw `data` bytes to `path` inside a `0700` parent directory."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+        replace_path(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            with suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:
@@ -69,27 +133,40 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
     """
     target: Path | None = None
     try:
+        # Break import cycle with forersi.config.
         from forersi.config import user_state_dir
 
         target = user_state_dir() / "runtime-assets" / namespace / source.name
         if source.is_dir():
+            expected_files: set[Path] = set()
             for child in source.rglob("*"):
                 if "__pycache__" in child.parts or not child.is_file():
                     continue
                 dest = target / child.relative_to(source)
+                expected_files.add(dest.resolve())
                 content = child.read_text(encoding="utf-8")
-                if not dest.is_file() or dest.read_text(encoding="utf-8") != content:
+                encoded = content.encode("utf-8")
+                if not dest.is_file() or dest.read_bytes() != encoded:
                     write_private_text(dest, content)
+            if target.is_dir():
+                for existing in sorted(target.rglob("*"), reverse=True):
+                    if existing.is_file() and existing.resolve() not in expected_files:
+                        existing.unlink(missing_ok=True)
+                    elif existing.is_dir():
+                        with suppress(OSError):
+                            existing.rmdir()
             return target.resolve()
 
         content = source.read_text(encoding="utf-8")
-        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+        encoded = content.encode("utf-8")
+        if not target.is_file() or target.read_bytes() != encoded:
             write_private_text(target, content)
         return target.resolve()
-    except (ImportError, OSError):
+    except (ImportError, OSError, UnicodeError):
         if target is not None and target.exists():
             return target.resolve()
         try:
+            # Break import cycle with forersi.utils.terminal.
             from forersi.utils.terminal import terminal_executable
 
             installed = terminal_executable().with_name(source.name)
@@ -121,11 +198,7 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 with suppress(OSError):
                     os.chmod(parent, stat.S_IRWXU)
             with suppress(OSError):
-                mode = (
-                    stat.S_IRWXU
-                    if os.path.isdir(failed_path)
-                    else stat.S_IWRITE | stat.S_IREAD
-                )
+                mode = stat.S_IRWXU if os.path.isdir(failed_path) else stat.S_IWRITE | stat.S_IREAD
                 os.chmod(failed_path, mode)
             try:
                 func(failed_path)

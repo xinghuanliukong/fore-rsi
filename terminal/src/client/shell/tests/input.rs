@@ -1231,11 +1231,22 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         assert!(active_shell.fore_rsi_stop_armed_until.is_some());
     }
 
-    // Once the live agent process exits (even if stale `running` metadata remains) or all
-    // workflow agent panes close, Ctrl+C exits immediately.
-    let mut exited_agent_snap = snap.clone();
-    exited_agent_snap.agents.clear();
-    state.set_snapshot(Box::new(exited_agent_snap));
+    // Zero-PTY headless worker panes have no interactive `agents` entries, so active
+    // `forersi_state = "running"` still arms confirmation until `forersi_workflow_status`
+    // transitions to a terminal/stopped state (or all workflow agent panes close).
+    let mut headless_running_snap = snap.clone();
+    headless_running_snap.agents.clear();
+    let mut headless_shell = ClientShellState::new(make_progress_config());
+    headless_shell.set_snapshot(Box::new(headless_running_snap.clone()));
+    headless_shell.set_pane_surface(surface());
+    assert!(headless_shell.handle_input_bytes(&[0x03]).exit.is_none());
+    assert!(headless_shell.fore_rsi_stop_armed_until.is_some());
+
+    let mut stopped_wf_snap = headless_running_snap;
+    stopped_wf_snap.panes[0]
+        .tokens
+        .push(("forersi_workflow_status".into(), "stopped".into()));
+    state.set_snapshot(Box::new(stopped_wf_snap));
     let exited_agent_ctrl_c = state.handle_input_bytes(&[0x03]);
     assert_eq!(
         exited_agent_ctrl_c.exit,
@@ -1548,6 +1559,57 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(zh_text.contains("重载配置"), "{zh_text}");
         assert!(state.hits.sidebar_resume.is_empty());
 
+        // Expired login projects `"auth_required"` (`coordinator  需登录`) onto Coordinator in sidebar.
+        let mut auth_snap = snap.clone();
+        auth_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "forersi_state");
+        auth_snap.panes[1]
+            .tokens
+            .push(("forersi_state".into(), "auth_required".into()));
+        let mut auth_surface = surface();
+        auth_surface.projection_revision = auth_snap.revision;
+        state.set_snapshot(Box::new(auth_snap));
+        state.set_pane_surface(auth_surface);
+        let auth_frame = state
+            .compose(106, 30)
+            .expect("compose auth-required sidebar")
+            .frame;
+        let auth_text = rendered_lines(&auth_frame).join("\n");
+        assert!(auth_text.contains("coordinator  需登录"), "{auth_text}");
+
+        // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` routes
+        // `(需登录)` exclusively onto `! 账号与预算 (需登录)` rather than member rows.
+        state.overlay = None;
+        let mut budget_auth_snap = snap.clone();
+        budget_auth_snap.panes[0].tokens.push((
+            "forersi_session_dir".into(),
+            temp_dir
+                .join("auth-budget-session")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        budget_auth_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "forersi_state");
+        budget_auth_snap.panes[1]
+            .tokens
+            .push(("forersi_state".into(), "auth_required".into()));
+        let mut budget_auth_surface = surface();
+        budget_auth_surface.projection_revision = budget_auth_snap.revision;
+        state.set_snapshot(Box::new(budget_auth_snap));
+        state.set_pane_surface(budget_auth_surface);
+        let budget_auth_frame = state
+            .compose(106, 30)
+            .expect("compose budget-bar auth-required sidebar")
+            .frame;
+        let budget_auth_text = rendered_lines(&budget_auth_frame).join("\n");
+        assert!(
+            budget_auth_text.contains("! 账号与预算 (需登录)")
+                && !budget_auth_text.contains("coordinator  需登录"),
+            "{budget_auth_text}"
+        );
+
         // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
         let resume_session_dir = temp_dir.join("resumable-session");
         snap.panes[0].tokens.push((
@@ -1578,12 +1640,30 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
         assert!(
-            focused_zh_text.contains("⏸ 当前状态：已暂停"),
+            focused_zh_text.contains("|| 当前状态：已暂停"),
             "{focused_zh_text}"
         );
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
+        assert!(
+            focused_zh_text.contains("⚙ 账号与预算"),
+            "{focused_zh_text}"
+        );
+        assert!(!state.hits.sidebar_budget.is_empty());
         assert!(!state.hits.sidebar_resume.is_empty());
         assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
+
+        let budget_hit = state.hits.sidebar_budget;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: budget_hit.x + 1,
+            row: budget_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written open_budget view request"),
+            "open_budget\n"
+        );
 
         let resume_hit = state.hits.sidebar_resume;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
@@ -1604,7 +1684,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let resuming_text = rendered_lines(&resuming_frame).join("\n");
         assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
-        // Advertising a running session pins `● 当前状态：运行中` + `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
+        // Advertising a running session pins `● 当前状态：运行中` + `|| 暂停` + `■ 终止` (with 2-click confirmation).
         let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
         running_snap.revision = 4;
         running_snap.panes[0]
@@ -1632,7 +1712,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             running_text.contains("● 当前状态：运行中"),
             "{running_text}"
         );
-        assert!(running_text.contains("⏸ 暂停"), "{running_text}");
+        assert!(running_text.contains("|| 暂停"), "{running_text}");
         assert!(running_text.contains("■ 终止"), "{running_text}");
         let finish_hit = state.hits.sidebar_finish;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
@@ -1659,6 +1739,288 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .expect("written stop request"),
             "finish\n"
         );
+
+        // Nested RSI inner sessions (`子会话`): live inner sessions expand with their own
+        // `工作进展` and dormant members; historical ones start collapsed; clicking switches views.
+        let mut rsi_snap = state.snapshot.as_deref().expect("snapshot").clone();
+        rsi_snap.revision = 5;
+        rsi_snap.panes[0].focused = true;
+        rsi_snap.panes[0].tokens.push((
+            "forersi_root_session_dir".into(),
+            resume_session_dir.to_string_lossy().into_owned(),
+        ));
+        rsi_snap.panes[0].tokens.push((
+            "forersi_inner_catalog".into(),
+            "inner-live|#1|1;inner-old|#0|0".into(),
+        ));
+        let mut inner_member = make_member(
+            "pane_inner_exp",
+            "explorers",
+            "3",
+            "explorer-9",
+            "running",
+            false,
+        );
+        inner_member
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-live".into()));
+        let mut old_member = make_member(
+            "pane_old_exp",
+            "explorers",
+            "3",
+            "explorer-7",
+            "retired",
+            false,
+        );
+        old_member
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-old".into()));
+        rsi_snap.panes.push(inner_member);
+        rsi_snap.panes.push(old_member);
+        let mut rsi_surface = surface();
+        rsi_surface.projection_revision = 5;
+        state.set_snapshot(Box::new(rsi_snap));
+        state.set_pane_surface(rsi_surface);
+        let rsi_frame = state.compose(106, 40).expect("compose nested rsi").frame;
+        let rsi_text = rendered_lines(&rsi_frame).join("\n");
+        assert!(rsi_text.contains("子会话"), "{rsi_text}");
+        assert!(rsi_text.contains("▾ ● inner-live"), "{rsi_text}");
+        assert!(rsi_text.contains("#1"), "{rsi_text}");
+        assert!(rsi_text.contains("explorer-9  运行中"), "{rsi_text}");
+        assert!(rsi_text.contains("▸ ○ inner-old"), "{rsi_text}");
+        assert!(!rsi_text.contains("explorer-7"), "{rsi_text}");
+
+        // Clicking `inner-live` writes `inner:inner-live` to `.view-request` and highlights nested `◉ 工作进展`.
+        let inner_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.as_deref() == Some("inner-live"))
+            .expect("inner-live view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner_switch.x + 1,
+            row: inner_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written inner view request"),
+            "inner:inner-live\n"
+        );
+        let inner_active_frame = state.compose(106, 40).expect("compose inner active").frame;
+        let inner_active_text = rendered_lines(&inner_active_frame).join("\n");
+        assert!(
+            inner_active_text.contains(" ◈ 工作进展"),
+            "{inner_active_text}"
+        );
+        assert!(
+            inner_active_text.contains(" │ ◉ 工作进展"),
+            "{inner_active_text}"
+        );
+
+        // Clicking `▸` on `inner-old` expands its dormant members (`explorer-7`).
+        let old_toggle = state
+            .hits
+            .fore_rsi_inner_toggles
+            .iter()
+            .find(|h| h.inner_session == "inner-old")
+            .expect("inner-old toggle")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: old_toggle.x + 1,
+            row: old_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let expanded_old_frame = state
+            .compose(106, 44)
+            .expect("compose expanded old inner")
+            .frame;
+        let expanded_old_text = rendered_lines(&expanded_old_frame).join("\n");
+        assert!(
+            expanded_old_text.contains("explorer-7  已结束"),
+            "{expanded_old_text}"
+        );
+
+        // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.
+        let root_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.is_none() && h.rect.height == 1)
+            .expect("root view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: root_switch.x + 1,
+            row: root_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written root view request"),
+            "root\n"
+        );
+
+        // Cross-page global alert pill: hidden while `工作进展` is focused (so `#pause-bar` is never
+        // duplicated), visible + 1-click actionable at top-right when viewing any agent pane.
+        let mut alert_on_progress = state.snapshot.as_deref().expect("snapshot").clone();
+        alert_on_progress.revision = 6;
+        alert_on_progress.panes[0].focused = true;
+        alert_on_progress.panes[0]
+            .tokens
+            .push(("forersi_alert_kind".into(), "quota_ready".into()));
+        alert_on_progress.panes[0].tokens.push((
+            "forersi_alert_text".into(),
+            "gemini-4-neon 额度预计已重置".into(),
+        ));
+        let mut alert_surface_progress = surface();
+        alert_surface_progress.projection_revision = 6;
+        state.set_snapshot(Box::new(alert_on_progress.clone()));
+        state.set_pane_surface(alert_surface_progress);
+        let _ = state.compose(116, 30).expect("compose alert on progress");
+        assert!(
+            state.hits.fore_rsi_alert_resume.is_empty(),
+            "Global alert pill must stay hidden on focused progress pane"
+        );
+
+        let mut alert_on_agent = alert_on_progress;
+        alert_on_agent.revision = 7;
+        alert_on_agent.panes[0].focused = false;
+        if let Some(agent_pane) = alert_on_agent
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == "pane_inner_exp")
+        {
+            agent_pane.focused = true;
+        }
+        let mut alert_surface_agent = surface();
+        alert_surface_agent.projection_revision = 7;
+        state.set_snapshot(Box::new(alert_on_agent));
+        state.set_pane_surface(alert_surface_agent);
+        let agent_alert_frame = state
+            .compose(116, 30)
+            .expect("compose alert on agent pane")
+            .frame;
+        let agent_alert_text = rendered_lines(&agent_alert_frame).join("\n");
+        assert!(
+            agent_alert_text.contains("● gemini-4-neon 额度预计已重置"),
+            "{agent_alert_text}"
+        );
+        assert!(
+            agent_alert_text.contains("▶ 恢复运行"),
+            "{agent_alert_text}"
+        );
+        assert!(
+            !state.hits.fore_rsi_alert_resume.is_empty()
+                && !state.hits.fore_rsi_alert_budget.is_empty(),
+            "Expected clickable alert pill buttons on focused agent pane"
+        );
+        let alert_resume_hit = state.hits.fore_rsi_alert_resume;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: alert_resume_hit.x + 1,
+            row: alert_resume_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written resume_alert request"),
+            "resume_alert\n"
+        );
+
+        // Legacy 80-char server token truncation recovery: when a running server truncated
+        // `forersi_root_session_dir` (> 80 chars) and `forersi_inner_catalog` at 80 chars,
+        // the client resolves the real sibling session directory containing `runtime/workflow.json`,
+        // omits partial trailing catalog fragments, and recovers mounted `forersi_inner_session` panes.
+        let _ = std::fs::remove_file(resume_session_dir.join("runtime").join(".view-request"));
+        let outputs_parent = resume_session_dir.join("outputs");
+        let min_leaf_pad = 86_usize.saturating_sub(
+            outputs_parent
+                .to_string_lossy()
+                .chars()
+                .count()
+                .saturating_add(1),
+        );
+        let leaf_name = format!(
+            "rsi-inference-pro6000-qwen4{}",
+            "-x".repeat(min_leaf_pad.saturating_sub(27).div_ceil(2))
+        );
+        let full_long_session_dir = outputs_parent.join(leaf_name);
+        std::fs::create_dir_all(full_long_session_dir.join("runtime"))
+            .expect("create long session runtime dir");
+        std::fs::write(
+            full_long_session_dir.join("runtime").join("workflow.json"),
+            "{\"state\": \"running\"}\n",
+        )
+        .expect("write long session workflow.json");
+        let full_long_str = full_long_session_dir.to_string_lossy().into_owned();
+        assert!(full_long_str.chars().count() > 80, "{full_long_str}");
+        let truncated_dir: String = full_long_str.chars().take(80).collect();
+        if std::path::Path::new(&truncated_dir) != resume_session_dir {
+            let _ = std::fs::remove_dir_all(&truncated_dir);
+        }
+        let full_catalog =
+            "inner-live|#1|1;rsi-inference-5h|#0|0;sglang-a100-5h-600|#0|0;inner-old|#0|0-----";
+        let truncated_catalog: String = full_catalog.chars().take(80).collect();
+        assert!(
+            truncated_catalog.ends_with(";inner-") || !truncated_catalog.ends_with("|0"),
+            "{truncated_catalog}"
+        );
+        let mut trunc_snap = state.snapshot.as_deref().expect("snapshot").clone();
+        trunc_snap.revision = 8;
+        trunc_snap.panes[0].focused = true;
+        trunc_snap.panes[0].tokens.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "forersi_session_dir"
+                    | "forersi_root_session_dir"
+                    | "forersi_inner_catalog"
+                    | "forersi_alert_kind"
+                    | "forersi_alert_text"
+            )
+        });
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_session_dir".into(), truncated_dir.clone()));
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_root_session_dir".into(), truncated_dir.clone()));
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_inner_catalog".into(), truncated_catalog));
+        let mut trunc_surface = surface();
+        trunc_surface.projection_revision = 8;
+        state.set_snapshot(Box::new(trunc_snap));
+        state.set_pane_surface(trunc_surface);
+        let trunc_frame = state.compose(106, 44).expect("compose truncated rsi").frame;
+        let trunc_text = rendered_lines(&trunc_frame).join("\n");
+        // Mounted `inner-old` is recovered via `forersi_inner_session`, without any ghost partial row.
+        assert!(trunc_text.contains("inner-old"), "{trunc_text}");
+        let trunc_inner_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.as_deref() == Some("inner-live"))
+            .expect("truncated inner-live view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: trunc_inner_switch.x + 1,
+            row: trunc_inner_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(full_long_session_dir.join("runtime").join(".view-request"))
+                .expect("recovered long session .view-request"),
+            "inner:inner-live\n"
+        );
+        assert!(!std::path::Path::new(&truncated_dir)
+            .join("runtime")
+            .join(".view-request")
+            .exists());
 
         // Right-click context menu and Prefix mode bar also localize in Chinese.
         let pane_rect = state.hits.panes[0].rect;
@@ -1703,4 +2065,52 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "en\n"
         );
     });
+}
+
+#[test]
+fn passive_mouse_hover_coalesces_bursts_and_deduplicates_same_cell() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.overlay = None;
+    let snap = snapshot();
+    let mut pane_surface = surface();
+    pane_surface.panes[0].mouse_reporting = true;
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(pane_surface);
+    let _ = state
+        .compose(106, 24)
+        .expect("compose mouse-reporting pane");
+    let pane_hit = state.hits.panes[0].clone();
+
+    let moved = |column, row| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+
+    // A burst of three back-to-back passive Moved packets forwards only the latest hover cell.
+    let burst = state.handle_raw_events(vec![
+        moved(pane_hit.inner_rect.x, pane_hit.inner_rect.y),
+        moved(pane_hit.inner_rect.x + 1, pane_hit.inner_rect.y),
+        moved(pane_hit.inner_rect.x + 2, pane_hit.inner_rect.y + 1),
+    ]);
+    assert_eq!(burst.requests.len(), 1);
+
+    // Repeating passive hover on the exact same cell sends zero duplicate IPC traffic.
+    let same_cell = state.handle_raw_events(vec![moved(
+        pane_hit.inner_rect.x + 2,
+        pane_hit.inner_rect.y + 1,
+    )]);
+    assert!(same_cell.requests.is_empty());
+
+    // Moving onto the left sidebar clears the hover cell so returning to (2, 1) re-delivers it.
+    let leave = state.handle_raw_events(vec![moved(1, 2)]);
+    assert!(leave.requests.is_empty());
+    let reenter = state.handle_raw_events(vec![moved(
+        pane_hit.inner_rect.x + 2,
+        pane_hit.inner_rect.y + 1,
+    )]);
+    assert_eq!(reenter.requests.len(), 1);
 }

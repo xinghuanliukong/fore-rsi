@@ -5,27 +5,107 @@
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
-from forersi.reporting import BASELINE_ID
+from forersi.reporting import (
+    BASELINE_ID,
+    ComparisonKey,
+    MeasuredBaseline,
+    comparison_key,
+    improvement_percent,
+    relative_improvement_percent,
+)
+from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.quota_recovery import (
+    AUTH_STOP_KEYWORDS,
+    DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
+    QUOTA_AUTO_RESUME_GRACE_SECONDS,
+    QUOTA_RESET_ETA_RE,
+    ROLLING_QUOTA_KEYWORDS,
+    compact_reset_eta,
+    parse_quota_stop_actor_and_model,
+    parse_reset_eta_seconds,
+)
+
+__all__ = [
+    "ACTIVE_STATUSES",
+    "COLOR_AMBER",
+    "COLOR_BLUE",
+    "COLOR_GREEN",
+    "COLOR_LAVENDER",
+    "COLOR_LIME",
+    "COLOR_ROSE",
+    "COLOR_SKY",
+    "STATUS_STYLES",
+    "DisplayStatus",
+    "GainTier",
+    "PauseDiagnostic",
+    "classify_measurement_gain",
+    "compact_metric_unit",
+    "compact_node_owner_badge",
+    "display_harness_badge",
+    "format_model_effort_badge",
+    "localize_knowledge_category",
+    "localize_role_noun",
+    "localize_system_summary",
+    "localize_workgroup_name",
+    "measurement_parent_gains",
+    "parse_reset_eta_seconds",
+    "resolve_node_agent_role",
+    "resolve_node_display_color",
+    "resolve_node_role_model",
+    "summarize_pause_reason",
+    "translate",
+]
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+type GainTier = Literal["parent", "baseline_only", "parent_only", "regressed", "neutral"]
+type PauseKind = Literal[
+    "quota",
+    "auth",
+    "budget",
+    "deadline",
+    "condition",
+    "operator",
+    "fault",
+    "completed",
+]
+
+
+@dataclass(frozen=True)
+class PauseDiagnostic:
+    """Human-readable diagnosis and recovery guidance when a session is paused or stopped."""
+
+    kind: PauseKind
+    sidebar_token: str
+    short_masthead: str
+    title: str
+    detail: str
+    toast: str
+    exhausted_model: str | None = None
+    reset_eta: str | None = None
+    quota_reset_due: bool = False
+    auto_resume_ready: bool = False
+
 
 COLOR_BLUE = "#2f6fed"
 COLOR_SKY = "#0891b2"
 COLOR_GREEN = "#16a34a"
+COLOR_LIME = "#65a30d"
 COLOR_AMBER = "#c27803"
 COLOR_ROSE = "#e11d48"
 COLOR_LAVENDER = "#7c3aed"
@@ -52,6 +132,126 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
 }
 
 
+def measurement_parent_gains(
+    item: ExplorationItem,
+    measurement: ExperimentMetricResult,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> list[float]:
+    """Return percentage deltas comparing `measurement` against the nearest measured ancestor on each parent branch."""
+    key = comparison_key(measurement)
+    gains: list[float] = []
+    seen_roots: set[str] = set()
+    for direct_pid in dict.fromkeys(item.parent_exploration_ids):
+        control = next((c for c in measurement.parents if c.exploration_id == direct_pid), None)
+        if control is not None:
+            delta = relative_improvement_percent(measurement, control.value)
+            if delta is not None:
+                gains.append(delta)
+            continue
+        queue = [direct_pid]
+        visited: set[str] = set()
+        while queue:
+            pid = queue.pop(0)
+            if pid in visited:
+                continue
+            visited.add(pid)
+            ref_value: float | None = None
+            if pid == BASELINE_ID:
+                if (base := baselines.get(key)) is not None:
+                    ref_value = base.value
+            elif (anc_item := items_by_id.get(pid)) is not None:
+                valid_match = next(
+                    (
+                        m
+                        for m in anc_item.measurements
+                        if comparison_key(m) == key and m.status == "valid" and m.value is not None
+                    ),
+                    None,
+                )
+                if valid_match is not None:
+                    ref_value = valid_match.value
+                else:
+                    queue.extend(anc_item.parent_exploration_ids)
+            if ref_value is not None and pid not in seen_roots:
+                seen_roots.add(pid)
+                delta = relative_improvement_percent(measurement, ref_value)
+                if delta is not None:
+                    gains.append(delta)
+    return gains
+
+
+def classify_measurement_gain(
+    item: ExplorationItem,
+    measurement: ExperimentMetricResult,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> GainTier:
+    """Distinguish genuine forward gain over parent(s) (`COLOR_GREEN`) from baseline-only gain (`COLOR_LIME`)."""
+    if (
+        item.exploration_id == BASELINE_ID
+        or measurement.status != "valid"
+        or measurement.value is None
+    ):
+        return "neutral"
+    key = comparison_key(measurement)
+    base_gain = improvement_percent(measurement, baselines.get(key))
+    parent_gains = measurement_parent_gains(
+        item, measurement, baselines=baselines, items_by_id=items_by_id
+    )
+    beat_base = base_gain is not None and base_gain > 0.05
+    lost_base = base_gain is not None and base_gain < -0.05
+    beat_parents = (bool(parent_gains) and min(parent_gains) > 0.05) or (
+        not parent_gains and beat_base
+    )
+    lost_parents = bool(parent_gains) and min(parent_gains) < -0.05
+
+    if beat_parents and not lost_base:
+        return "parent"
+    if beat_base and not beat_parents:
+        return "baseline_only"
+    if beat_parents and lost_base:
+        return "parent_only"
+    if (lost_base and not beat_parents) or (base_gain is None and lost_parents):
+        return "regressed"
+    return "neutral"
+
+
+def resolve_node_display_color(
+    item: ExplorationItem | None,
+    status: DisplayStatus | None,
+    *,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> str:
+    """Resolve card/badge color: `COLOR_GREEN` when advancing over parent(s), `COLOR_LIME` when baseline-only."""
+    if item is None or status is None:
+        return "default"
+    if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
+        return "default"
+    if status not in ("mature", "approved", "retired"):
+        return STATUS_STYLES[status][1]
+
+    valid_all = [m for m in item.measurements if m.status == "valid" and m.value is not None]
+    if not valid_all:
+        return COLOR_GREEN if status in ("mature", "approved") else "default"
+
+    adopted = set(item.adopted_conditions)
+    scoped = [m for m in valid_all if not adopted or m.condition in adopted]
+    candidates = scoped or valid_all
+    tiers = {
+        classify_measurement_gain(item, m, baselines=baselines, items_by_id=items_by_id)
+        for m in candidates
+    }
+    if "parent" in tiers:
+        return COLOR_GREEN
+    if "baseline_only" in tiers or "parent_only" in tiers:
+        return COLOR_LIME
+    return "default"
+
+
 def translate(text: str, language: UiLanguage) -> str:
     """Return the localized UI string for `text` in `language` (`"en"` or `"zh"`).
 
@@ -74,28 +274,150 @@ def compact_metric_unit(unit: str) -> str:
     )
 
 
-MODEL_EFFORT_PAREN_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", flags=re.IGNORECASE)
-MODEL_EFFORT_SUFFIX_RE = re.compile(
-    r"^(gemini-[0-9a-z.-]+?)-(?:low|medium|high|xhigh|max)$",
-    flags=re.IGNORECASE,
-)
-
-
 def clean_model_label(raw_model: str | None) -> str:
     """Normalize display or transcript model strings into clean canonical model IDs."""
-    if not raw_model:
+    return normalize_model_and_effort(raw_model)[0]
+
+
+def format_model_effort_badge(
+    raw_model: str | None,
+    raw_effort: str | None = None,
+    *,
+    max_cells: int | None = None,
+) -> str:
+    """Format `model · effort` without duplicate effort tokens, compacting cleanly when tight."""
+    model, effort = normalize_model_and_effort(raw_model, raw_effort)
+    if not model and not effort:
         return ""
-    cleaned = MODEL_EFFORT_PAREN_RE.sub("", raw_model.strip()).strip()
+    if not model:
+        return effort
+    full = f"{model} · {effort}" if effort else model
+    if max_cells is None or len(full) <= max_cells:
+        return full
+    short_model = compact_model_badge(model, max_cells=max_cells)
+    compact = f"{short_model} · {effort}" if effort else short_model
+    if len(compact) <= max_cells:
+        return compact
+    if max_cells <= 1:
+        return "…"
+    return compact[: max_cells - 1] + "…"
+
+
+ROLE_NOUNS_ZH: dict[str, str] = {
+    "Coordinator": "协调者",
+    "Explorer": "探索者",
+    "Experimenter": "实验者",
+    "Checker": "审查者",
+    "Watchdog": "巡检者",
+    "Auditor": "稽核者",
+    "Verifier": "核验者",
+    "Supervisor": "监督者",
+    "Maintainer": "维护者",
+    "Curator": "编纂者",
+    "Designer": "设计者",
+}
+
+
+WORKGROUP_NAMES_ZH: dict[str, str] = {
+    "global": "全局",
+    "explorers": "探索组",
+    "experimenters": "实验组",
+    "checkers": "审查组",
+    "watchdogs": "巡检组",
+    "auditors": "稽核组",
+    "verifiers": "核验组",
+    "supervisors": "监督组",
+    "maintainers": "维护组",
+    "curators": "编纂组",
+    "designers": "设计组",
+}
+
+
+def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
+    """Return a clean human workgroup label (`探索组` in Chinese, `Explorers` in English)."""
+    cleaned = workgroup.strip()
+    if not cleaned:
+        return ""
+    if "/" in cleaned:
+        prefix, tail = cleaned.rsplit("/", 1)
+        return f"{prefix}/{localize_workgroup_name(tail, language)}"
     lower = cleaned.lower()
-    if lower in ("gemini 4 neon", "gemini-4-neon"):
-        return "gemini-4-neon"
-    if lower in ("gemini 4 hydrogen", "gemini-4-hydrogen"):
-        return "gemini-4-hydrogen"
-    if lower in ("gemini 4 carbon", "gemini-4-carbon"):
-        return "gemini-4-carbon"
-    if match := MODEL_EFFORT_SUFFIX_RE.match(cleaned):
-        return match.group(1).lower()
-    return cleaned
+    if language == "zh":
+        if zh := WORKGROUP_NAMES_ZH.get(lower):
+            return zh
+        role = infer_role_name(lower.rstrip("s"), {})
+        tr_role = translate(role, language)
+        if tr_role != role:
+            return f"{tr_role}组"
+        return cleaned
+    builtin_en = {
+        "global": "Global",
+        "explorers": "Explorers",
+        "experimenters": "Experimenters",
+        "checkers": "Checkers",
+        "watchdogs": "Watchdogs",
+        "auditors": "Auditors",
+        "verifiers": "Verifiers",
+        "supervisors": "Supervisors",
+        "maintainers": "Maintainers",
+        "curators": "Curators",
+        "designers": "Designers",
+    }
+    return builtin_en.get(lower, cleaned)
+
+
+def localize_role_noun(role: str, language: UiLanguage) -> str:
+    """Return natural role nouns (`探索者`, `实验者`, `监督者`) in Chinese, or `role` in English."""
+    if language != "zh":
+        return role
+    if noun := ROLE_NOUNS_ZH.get(role):
+        return noun
+    translated = translate(role, language)
+    if translated != role and not translated.endswith("者"):
+        return f"{translated}者"
+    return translated
+
+
+KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
+    "evaluation": "评测与实验基建",
+    "speculative decoding": "投机解码",
+    "speculative-decoding": "投机解码",
+    "engineering": "工程与代码演进",
+    "architecture": "架构设计",
+    "kernels": "算子与内核",
+    "workflow": "工作流机制",
+    "optimization": "性能优化",
+    "algorithms": "算法与数学结构",
+    "systems": "系统与运行时",
+}
+
+BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
+DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
+AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
+
+
+def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
+    """Localize common English `knowledge_base/` category folder titles in Chinese UI."""
+    cleaned = category_title.strip()
+    if language != "zh" or not cleaned:
+        return cleaned
+    return KNOWLEDGE_CATEGORIES_ZH.get(cleaned.lower(), cleaned)
+
+
+def localize_system_summary(text: str, language: UiLanguage) -> str:
+    """Localize built-in runtime node summaries (`Baseline workflow snapshot`, `Deployed onto...`)."""
+    if language != "zh" or not text:
+        return text
+    stripped = text.strip()
+    if stripped == "Registered starting workflow baseline #0.":
+        return "已登记初始工作流基线 #0。"
+    if match := BASELINE_SNAPSHOT_SUMMARY_RE.match(stripped):
+        return f"基线工作流快照（{match.group(1)}）。"
+    if match := DEPLOYED_INNER_SUMMARY_RE.match(stripped):
+        return f"已部署至内层会话 `{match.group(1)}`。"
+    if match := AUDITING_NODES_SUMMARY_RE.match(stripped):
+        return f"正在审查 `{match.group(2)}` 中的 {match.group(1)} 个节点。"
+    return text
 
 
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
@@ -120,6 +442,69 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     if len(short) > max_cells:
         return short[: max(1, max_cells - 1)] + "…"
     return short
+
+
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+
+
+def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
+    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    if not raw_author:
+        return ""
+    cleaned = raw_author.strip()
+    if len(cleaned) <= max_cells:
+        return cleaned
+    if max_cells <= 1:
+        return "…"
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        if len(suffix) + 2 <= max_cells:
+            keep = max_cells - len(suffix) - 1
+            return f"{stem[:keep]}…{suffix}"
+    return cleaned[: max_cells - 1] + "…"
+
+
+def resolve_node_author_name(item: ExplorationItem | None) -> str:
+    """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
+    if item is None or item.reused_from:
+        return ""
+    if item.explorer_name and (member := item.explorer_name.strip()):
+        return member
+    if (
+        item.workgroup_name
+        and (workgroup_name := item.workgroup_name.strip())
+        and workgroup_name != "global"
+    ):
+        return workgroup_name
+    return ""
+
+
+def compact_node_owner_badge(
+    app: Any,
+    item: ExplorationItem | None,
+    *,
+    max_cells: int = 28,
+) -> str:
+    """Format a workflow-neutral `author · model` badge (`explorer-1 · neon`, `supervisor · gpt-5.4`)."""
+    author = resolve_node_author_name(item)
+    raw_model = resolve_node_role_model(app, item, "explorer")
+    model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
+    if author and model_tag:
+        full = f"{author} · {model_tag}"
+        if len(full) <= max_cells:
+            return full
+        if max_cells >= 11:
+            model_budget = min(len(model_tag), max(6, (max_cells - 3) // 2))
+            short_model = compact_model_badge(raw_model, max_cells=model_budget)
+            author_budget = max(4, max_cells - 3 - len(short_model))
+            short_author = compact_author_badge(author, max_cells=author_budget)
+            return f"{short_author} · {short_model}"
+        return compact_author_badge(author, max_cells=max_cells)
+    if author:
+        return compact_author_badge(author, max_cells=max_cells)
+    if model_tag:
+        return compact_model_badge(raw_model, max_cells=max_cells)
+    return ""
 
 
 def resolve_node_role_model(
@@ -148,7 +533,7 @@ def resolve_node_role_model(
     }[role]
     if not agent_name:
         return ""
-    expected_wg = {
+    expected_workgroup = {
         "explorer": item.workgroup_name or "explorers",
         "checker": "checkers",
         "experimenter": "experimenters",
@@ -159,7 +544,7 @@ def resolve_node_role_model(
         fallback_model = ""
         for member in team_snapshot.members:
             if member.agent == agent_name and member.model:
-                if not expected_wg or member.workgroup == expected_wg:
+                if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
                     fallback_model = clean_model_label(member.model)
@@ -180,7 +565,7 @@ def resolve_node_role_model(
                 candidate_model = clean_model_label(member.models[0])
             if not candidate_model:
                 continue
-            if not expected_wg or member.workgroup == expected_wg:
+            if not expected_workgroup or member.workgroup == expected_workgroup:
                 return candidate_model
             if not fallback_usage_model:
                 fallback_usage_model = candidate_model
@@ -282,16 +667,18 @@ def read_saved_agent_model(
     with suppress(OSError, ValueError):
         usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
         for entry in usage.get("members", ()):
-            if isinstance(entry, dict) and entry.get("agent") == agent_name and (
-                not workgroup_name or entry.get("workgroup") == workgroup_name
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
             ):
                 by_model = entry.get("by_model")
                 if isinstance(by_model, dict) and by_model:
                     best = max(
                         by_model.items(),
-                        key=lambda kv: int(kv[1].get("total_tokens", 0))
-                        if isinstance(kv[1], dict)
-                        else 0,
+                        key=lambda kv: (
+                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
+                        ),
                     )[0]
                     if best:
                         return clean_model_label(str(best))
@@ -301,244 +688,31 @@ def read_saved_agent_model(
     return ""
 
 
-@dataclass(frozen=True, slots=True)
-class NodeInnerSession:
-    """Subordinate task session associated with an RSI workflow node."""
-
-    name: str
-    live: bool = False
-
-
-def resolve_node_inner_sessions(
-    session_directory: Path,
-    items: Sequence[ExplorationItem],
-    raw_checkpoint: Mapping[str, Any] | None,
-) -> dict[str, tuple[NodeInnerSession, ...]]:
-    """Map workflow node `#ID`s to their subordinate task sessions (`live=True` first).
-
-    Returns `{}` immediately for ordinary Layer-1 task sessions where nodes do not own
-    workflow directories or inner-session bindings.
-    """
-    if not items:
-        return {}
-    session_root = session_directory.resolve()
-    workspaces_root = (session_root / "workspaces").resolve()
-    node_ids: set[str] = set()
-    ws_path_to_id: dict[Path, str] = {}
-    baseline_item: ExplorationItem | None = None
-    for item in items:
-        if not item.exploration_id:
-            continue
-        node_ids.add(item.exploration_id)
-        if item.exploration_id == BASELINE_ID:
-            baseline_item = item
-        if item.code_workspace_path:
-            with suppress(OSError):
-                ws_path_to_id[Path(item.code_workspace_path).resolve()] = item.exploration_id
-
-    has_rsi_ckpt = isinstance(raw_checkpoint, Mapping) and any(
-        key in raw_checkpoint
-        for key in (
-            "candidate_inner_sessions",
-            "managed_inner_sessions",
-            "active_inner_session",
-            "observing_candidate_id",
-        )
-    )
-    has_workflow_workspace = any((ws / "workflow.py").is_file() for ws in ws_path_to_id)
-    if not has_rsi_ckpt and not has_workflow_workspace:
-        return {}
-
-    def match_node_id(raw_wf_path: str | None) -> str | None:
-        if not raw_wf_path or not raw_wf_path.strip():
-            return None
-        candidate = Path(raw_wf_path.strip()).expanduser()
-        if candidate.name == "workflow.py":
-            candidate = candidate.parent
-        with suppress(OSError):
-            resolved = candidate.resolve()
-            if (direct := ws_path_to_id.get(resolved)) is not None:
-                return direct
-            if resolved.parent == workspaces_root:
-                prefix, sep, _ = resolved.name.partition("-")
-                if sep and prefix in node_ids:
-                    return prefix
-        return None
-
-    output_root = session_root.parent.resolve()
-    candidate_dirs: dict[str, Path] = {}
-
-    def register_session_ref(raw_ref: str | None) -> str | None:
-        if not raw_ref or not raw_ref.strip():
-            return None
-        cleaned = raw_ref.strip()
-        p = Path(cleaned).expanduser()
-        target_dir = (
-            p.resolve()
-            if (p.is_absolute() or len(p.parts) > 1)
-            else (output_root / cleaned).resolve()
-        )
-        if target_dir == session_root or not target_dir.name:
-            return None
-        candidate_dirs.setdefault(target_dir.name, target_dir)
-        return target_dir.name
-
-    # Stage 1: Collect explicit per-node bindings from `checkpoint.json`.
-    explicit_by_node: dict[str, list[str]] = {}
-    reference_by_node: dict[str, list[str]] = {}
-    if isinstance(raw_checkpoint, Mapping):
-        raw_map = raw_checkpoint.get("candidate_inner_sessions")
-        if isinstance(raw_map, Mapping):
-            for raw_cid, raw_list in raw_map.items():
-                cid = str(raw_cid).strip()
-                if cid in node_ids and isinstance(raw_list, list):
-                    for entry in raw_list:
-                        if isinstance(entry, str) and (sname := register_session_ref(entry)):
-                            explicit_by_node.setdefault(cid, []).append(sname)
-        active_ref = raw_checkpoint.get("active_inner_session")
-        active_name = register_session_ref(active_ref) if isinstance(active_ref, str) else None
-        managed_list = raw_checkpoint.get("managed_inner_sessions")
-        if isinstance(managed_list, list):
-            for entry in managed_list:
-                if isinstance(entry, str):
-                    register_session_ref(entry)
-        obs_cid = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
-        if obs_cid in node_ids and active_name:
-            explicit_by_node.setdefault(obs_cid, []).append(active_name)
-
-    # Stage 2: Scan sibling sessions in `output_root` for `workflow_spec` / `active_workflow.json` links.
-    with suppress(OSError):
-        for sib in sorted(output_root.iterdir()):
-            if sib != session_root and (sib / "runtime" / "workflow.json").is_file():
-                candidate_dirs.setdefault(sib.name, sib.resolve())
-
-    def read_raw_workflow_record(target_dir: Path) -> dict[str, Any] | None:
-        wf_path = target_dir / "runtime" / "workflow.json"
-        if not wf_path.is_file():
-            return None
-        with suppress(OSError, ValueError):
-            parsed = json.loads(wf_path.read_text("utf-8"))
-            if isinstance(parsed, dict):
-                return parsed
-        return None
-
-    # Stage 3: Check `--reference` sessions on `#0` when `#0` snapshots a matching workflow.
-    outer_raw_wf = read_raw_workflow_record(session_root)
-    if baseline_item is not None and isinstance(outer_raw_wf, Mapping):
-        raw_refs = outer_raw_wf.get("references")
-        base_source = (baseline_item.workflow_source or "").strip()
-        if isinstance(raw_refs, list):
-            for entry in raw_refs:
-                if not isinstance(entry, Mapping):
-                    continue
-                ref_name = str(entry.get("name") or "").strip()
-                ref_dir_raw = str(entry.get("directory") or "").strip()
-                if not ref_name:
-                    continue
-                ref_dir = (
-                    Path(ref_dir_raw).resolve()
-                    if ref_dir_raw
-                    else (output_root / ref_name).resolve()
-                )
-                if ref_dir == session_root:
-                    continue
-                ref_raw_wf = read_raw_workflow_record(ref_dir) if ref_dir.is_dir() else None
-                if ref_raw_wf is not None:
-                    ref_wf_name = str(ref_raw_wf.get("workflow_name") or "").strip()
-                    ref_wf_spec = str(ref_raw_wf.get("workflow_spec") or "").strip()
-                    if base_source and base_source not in (ref_wf_name, ref_wf_spec):
-                        continue
-                reference_by_node.setdefault(BASELINE_ID, []).append(ref_name)
-
-    # Stage 4: Determine live vs historical node ownership across candidate inner session directories.
-    live_by_node: dict[str, list[str]] = {}
-    historical_by_node: dict[str, list[str]] = {}
-    for sname, sdir in candidate_dirs.items():
-        if not sdir.is_dir():
-            continue
-        wf_info: dict[str, Any] | None = None
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            wf_info = WorkflowRunner.read_workflow_session(sdir)
-        raw_inner_wf = read_raw_workflow_record(sdir)
-        is_running = bool(wf_info and str(wf_info.get("state") or "") == "running")
-        spec_cid = (
-            match_node_id(str(raw_inner_wf.get("workflow_spec") or ""))
-            if isinstance(raw_inner_wf, Mapping)
-            else None
-        )
-        active_cid: str | None = None
-        active_wf_file = sdir / "runtime" / "active_workflow.json"
-        if active_wf_file.is_file():
-            with suppress(OSError, ValueError):
-                parsed_aw = json.loads(active_wf_file.read_text("utf-8"))
-                if isinstance(parsed_aw, Mapping) and parsed_aw.get("status") == "active":
-                    active_cid = match_node_id(str(parsed_aw.get("workflow_dir") or ""))
-
-        current_cid = active_cid or spec_cid
-        if current_cid is not None:
-            target_bucket = live_by_node if is_running else historical_by_node
-            target_bucket.setdefault(current_cid, []).append(sname)
-            if spec_cid is not None and spec_cid != current_cid:
-                historical_by_node.setdefault(spec_cid, []).append(sname)
-
-        history_file = sdir / "runtime" / "workflow_archive" / "history.jsonl"
-        if history_file.is_file():
-            with suppress(OSError, ValueError):
-                for line in history_file.read_text("utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    if isinstance(row, Mapping):
-                        for key in (
-                            "previous_workflow_spec",
-                            "previous_workflow_dir",
-                            "next_workflow_dir",
-                        ):
-                            arch_cid = match_node_id(str(row.get(key) or ""))
-                            if arch_cid is not None and arch_cid != current_cid:
-                                historical_by_node.setdefault(arch_cid, []).append(sname)
-
-    resolved_map: dict[str, tuple[NodeInnerSession, ...]] = {}
-    for cid in node_ids:
-        seen: set[str] = set()
-        ordered: list[NodeInnerSession] = []
-        for sname in live_by_node.get(cid, ()):
-            if sname not in seen:
-                seen.add(sname)
-                ordered.append(NodeInnerSession(name=sname, live=True))
-        for bucket in (
-            historical_by_node.get(cid, ()),
-            explicit_by_node.get(cid, ()),
-            reference_by_node.get(cid, ()),
-        ):
-            for sname in bucket:
-                if sname not in seen:
-                    seen.add(sname)
-                    ordered.append(NodeInnerSession(name=sname, live=False))
-        if ordered:
-            resolved_map[cid] = tuple(ordered)
-    return resolved_map
-
-
 ZH_TRANSLATIONS: dict[str, str] = {
     "No explorations to display": "暂无可显示的探索节点",
     "No team members to display": "暂无可显示的团队成员",
+    "No measured metrics to plot yet": "暂无可绘制的实验指标",
     "Zoom out (-)": "缩小进展图 (-)",
     "Reset zoom (0)": "重置进展图缩放 (0)",
     "Zoom in (+)": "放大进展图 (+)",
-    "All explorations are hidden by the active status filter (click the filter dot above to show)": (
-        "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
-    ),
     "Waiting for task submission…": "等待提交任务…",
     "New explorations are paused.": "新探索已暂停。",
     "Exploration is paused.": "探索已暂停。",
     "Waiting for baseline #0 to be registered…": "等待登记基线 #0…",
     "Overview": "概览",
     "Goal": "优化目标",
+    "Open →": "进入 →",
+    "{total} nodes ({mature} mature)": "{total} 节点（{mature} 已成熟）",
+    "{total} nodes": "{total} 节点",
     "Show full goal": "展开全文",
     "Collapse goal": "收起",
     "Explorations": "探索进展",
-    "Benchmark comparison": "实测对比",
+    "Unadopted": "未采纳",
+    "Unadopted ({count})": "未采纳（{count}）",
+    "Benchmark comparison": "实验对比",
+    "Subworkflows": "子工作流",
+    "{count} runs": "共 {count} 个",
+    "{count} articles": "{count} 篇知识",
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
@@ -551,13 +725,41 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cost & usage": "成本与用量",
     "Message space": "消息空间",
     "Message space ({count})": "消息空间（{count} 条）",
+    "Global shared": "全局共享",
+    "Global messages": "全局消息",
+    "Workgroup · {name}": "同组可见 · {name}",
+    "Direct messages": "定向消息",
+    "Shared benchmarks": "基准与验证",
+    "Shared profiles": "性能画像",
+    "Shared tools": "共享工具",
+    "Shared simulators": "模拟与重放",
+    "Shared scripts": "运行脚本",
+    "Shared fixtures": "测试样本",
+    "Shared module · {name}": "共享模块 · {name}",
+    "Team broadcast": "全局广播",
+    "Group channel": "组内频道",
+    "{count} msgs": "{count} 条消息",
+    "latest {time}": "最新 {time}",
+    "Global shared ({count})": "全局共享（{count} 项）",
+    "Global messages ({count})": "全局消息（{count} 频道）",
+    "Workgroup · {name} ({count})": "同组可见 · {name}（{count} 项）",
+    "Direct messages ({count})": "定向消息（{count} 频道）",
+    "Shared benchmarks ({count})": "基准与验证（{count} 项）",
+    "Shared profiles ({count})": "性能画像（{count} 项）",
+    "Shared tools ({count})": "共享工具（{count} 项）",
+    "Shared simulators ({count})": "模拟与重放（{count} 项）",
+    "Shared scripts ({count})": "运行脚本（{count} 项）",
+    "Shared fixtures ({count})": "测试样本（{count} 项）",
+    "Shared folder · {name} ({count})": "{name}（{count} 项）",
     "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
+    "Domain knowledge": "领域知识",
+    "Meta-knowledge": "元知识",
     "Domain knowledge ({count})": "知识（{count} 篇）",
     "Meta-knowledge ({count})": "元知识（{count} 篇）",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
-    "No knowledge entries yet": "暂无知识沉淀",
+    "No knowledge entries yet": "暂无知识条目",
     "No token or experiment usage recorded yet": "暂无模型 Token 或实验算力记录",
     "Estimated cost": "估算成本",
     "Unpriced": "未定价",
@@ -571,9 +773,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{models} (set rates in ~/.config/forersi/pricing.toml)": (
         "{models}（可在 ~/.config/forersi/pricing.toml 配置单价）"
     ),
-    "By role": "按角色拆分",
-    "By model": "按模型拆分",
-    "By node": "按节点拆分",
+    "By role": "按角色查看",
+    "By model": "按模型查看",
+    "By node": "按节点查看",
+    "By member": "按成员查看",
     "($/1M: in/cache/out, ↑ tiered)": "（单价 $/1M：输入/缓存/输出，↑ 含长上下文阶梯）",
     "Role": "角色",
     "Model": "模型",
@@ -587,12 +790,13 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Output": "输出",
     "Total": "合计",
     "Est. cost": "估算成本",
-    "Members": "成员明细",
+    "Members": "按成员查看",
     "Member": "成员",
-    "Harness": "后端",
+    "Harness": "运行后端",
     "{tokens} tok": "{tokens} Token",
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
+    "Proposal summary": "方案说明",
     "Experiments": "实验数据",
     "Watchdog report": "巡查报告",
     "Watchdog #{number}": "巡查报告 #{number}",
@@ -600,20 +804,37 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cannot read file": "无法读取文件",
     "Loading report…": "正在读取报告…",
     "Parents": "父节点",
-    "Task sessions": "任务会话",
+    "base #{parent_id}": "起点 #{parent_id}",
+    "fallback base #{parent_id}": "回退起点 #{parent_id}",
     "running": "运行中",
     "Outcome": "实验结论",
     "Experiment details": "实验记录",
     "Experiment running…": "评测运行中…",
     "Duration": "耗时",
     "estimated {duration}": "预计 {duration}",
-    "actual {duration}": "实测 {duration}",
+    "actual {duration}": "实际 {duration}",
     "prior stages: {stages}": "前序阶段：{stages}",
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
-    "Agent team": "Agent 团队",
-    "Control": "全局统筹",
+    "Agent team": "团队",
+    "Progress charts": "进展曲线",
+    "Milestones": "里程碑演进",
+    "Search trajectory": "探索轨迹",
+    "X-axis": "横轴",
+    "Time": "时间",
+    "Step": "步次",
+    "Tokens": "Token",
+    "Compute": "算力",
+    "PNG ↗": "高清图 ↗",
+    "Milestones chart": "里程碑图",
+    "Trajectory chart": "轨迹图",
+    "Opened {name}": "已打开 {name}",
+    "Rendering chart PNG…": "正在生成高清图表…",
+    "{valid} valid": "{valid} 有效",
+    "{screen} screen": "{screen} 快筛",
+    "{failed} failed": "{failed} 失败",
+    "Control": "全局",
     "Control & oversight": "全局与巡检",
     "Oversight pool": "巡检池",
     "Review pool": "审查池",
@@ -642,8 +863,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing publication batch…": "批量终审候选发布…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
-    "Supervising {item}…": "实时监督与审校 {item}…",
-    "Supervising inner run…": "实时监督内层运行…",
+    "Supervising {item}…": "监督 {item}…",
+    "Supervising inner run…": "监督内层运行…",
     "Running…": "运行中…",
     "sub {active}/{limit}": "子代理 {active}/{limit}",
     "sub {active}": "子代理 {active}",
@@ -652,27 +873,35 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Monitoring {item}": "监控 {item} 实验",
     "Ready": "就绪",
     "Queued": "排队中",
+    "Sign in required": "需登录",
+    "Sign in required ({harnesses})": "需登录（{harnesses}）",
     "Idle": "休眠",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
+    "Coordinator": "协调",
     "Explorer": "探索",
     "Supervisor": "监督",
+    "Auditor": "稽核",
+    "Verifier": "核验",
+    "Curator": "编纂",
+    "Designer": "设计",
+    "Watchdog": "巡检",
     "Checker": "审查",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",
     "Conclusion": "方案结论",
     "Experiment request": "实验需求",
     "Commands": "执行命令",
-    "Parent controls": "父节点实测对照",
+    "Parent controls": "父节点实验对照",
     "Measurements": "测量指标",
     "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",
     "Screen": "快筛",
-    "Running · est. {duration}": "评测中 · 预计 {duration}",
-    "Stage {stage} · implementing": "第 {stage} 阶段 · 实现中",
+    "Running · est. {duration}": "评测中（预计 {duration}）",
+    "Stage {stage} · implementing": "第 {stage} 阶段实现中",
     "Awaiting direction review": "等待方向审核",
     "Implementing & exploring": "方案探索与实现中",
     "Waiting in experiment queue": "排队等待评测资源",
@@ -681,15 +910,32 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Unadopted branch": "未采纳",
     "Published": "已发布",
     "Metric": "指标",
-    "Measured value": "实测值",
+    "Measured value": "实验值",
     "Baseline": "基线",
     "vs #{id}": "较 #{id}",
     "Control baseline": "对照基线",
     "Failed": "失败",
+    "Improved": "有效提升",
+    "Screen reference": "快筛参考",
+    "Regressed / failed": "回退/失败",
     "Screening / partial": "快筛/局部",
     "Branch stop reason": "分支停止原因",
     "{count} consecutive rounds without progress": "连续 {count} 轮无实质进展",
     "Paused": "已暂停",
+    "Running": "运行中",
+    "Completed": "已完成",
+    "Interrupted": "已中断",
+    "Best vs #0": "当前最优",
+    "new": "本轮",
+    "Release divider to fit chart": "松开分隔条后自动适配图表",
+    "Expand upper pane to view chart": "拉高上方区域以查看图表",
+    "{count} messages": "消息 {count} 条",
+    "{count} shared files": "共享基建 {count} 项",
+    "{count} knowledge articles": "知识条目 {count} 篇",
+    "Doc": "文档",
+    "Config": "配置",
+    "Data": "数据",
+    "Registered starting workflow baseline #0.": "已登记初始工作流基线 #0。",
     "New explorations paused": "新探索已暂停",
     "Stopped": "已停止",
     "{phase} ({state})": "{phase}（{state}）",
@@ -716,4 +962,313 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Blocked": "受阻",
     "Not adopted": "未采纳",
     "Mature": "已成熟",
+    "ref": "快筛",
+    "Subscriptions & budgets": "账号与预算",
+    "Accounts & budgets": "账号与预算",
+    "Models & budgets": "账号与预算",
+    "Retry resume": "立即重试恢复",
+    "By harness & budget": "按后端统计",
+    "Cap": "分项上限",
+    "Unlimited": "不限",
+    "Healthy": "正常",
+    "Quota out": "额度用尽",
+    "Cap reached": "已达上限",
+    "Partial quota": "部分模型限流",
+    "Failover active": "已自动接力",
+    "Click any member card to open its terminal": "点击成员卡片可直达对话终端",
+    "Compute slots": "实验资源",
+    "{online} online · {busy} in use ({total} total)": "已申请 {online} · 使用中 {busy}（共 {total}）",
+    "{online} online · {busy} in use": "已申请 {online} · 使用中 {busy}",
+    "Local host": "本机资源",
+    "{cores} cores{ram} · {free:.1f} GiB free": "{cores} 核{ram} · 磁盘可用 {free:.1f} GiB",
+    "Compute & local resources": "实验与本机资源",
+    "Local machine": "本机环境",
+    "{cores} CPU cores": "{cores} 核 CPU",
+    "{ram:.0f} GiB RAM": "{ram:.0f} GiB 内存",
+    "load {load:.1f}": "负载 {load:.1f}",
+    "Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)": (
+        "磁盘可用 {free:.1f} / {total:.1f} GiB（已用 {used:.0f}%）"
+    ),
+    "Target environment": "目标环境",
+    "Resource slot": "资源槽位",
+    "Status": "状态",
+    "Active lease": "当前占用",
+    "Specification": "规格说明",
+    "In use": "使用中",
+    "Standby": "待申请",
+    "Live experiments": "实验实时进展",
+    "{mature} mature / {total} nodes": "{mature} 已成熟 / 共 {total} 节点",
+    "Active workflow #{cid}": "当前工作流 #{cid}",
+    "{count} mature": "{count} 已成熟",
+    "{count} running": "{count} 实验中",
+    "{count} awaiting review": "{count} 待复核",
+    "{count} queued": "{count} 排队",
+    "Open experiments →": "进入实验详情 →",
+    "Condition / Metric": "条件 / 指标",
+    "#0 Baseline": "#0 基线",
+    "Best valid": "当前最优",
+    "Change": "提升",
+    "awaiting review": "待复核",
+    "Awaiting review": "已测待审",
+    "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
+    "Slots {busy}/{online}": "槽位 {busy}/{online}",
+    "Inner experiments · {name}": "内层实验 ({name})",
 }
+
+
+def display_harness_badge(harness_name: str) -> str:
+    """Format canonical harness names into concise operator labels (`antigravity` -> `agy`)."""
+    cleaned = harness_name.strip().lower()
+    if cleaned in ("antigravity", "agy"):
+        return "agy"
+    if cleaned in ("claude_code", "claude"):
+        return "claude"
+    return cleaned or "default"
+
+
+def format_remaining_eta(seconds: float) -> str:
+    """Format remaining positive countdown seconds as `1h47m`, `12m`, or `30s`."""
+    secs = max(1, round(seconds))
+    if secs >= 3600:
+        hours = secs // 3600
+        mins = (secs % 3600) // 60
+        return f"{hours}h{mins}m" if mins else f"{hours}h"
+    if secs >= 60:
+        return f"{secs // 60}m"
+    return f"{secs}s"
+
+
+def format_member_actor_zh(raw_member: str) -> str:
+    """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
+    cleaned = raw_member.strip()
+    if not cleaned:
+        return ""
+    agent = cleaned.rsplit("/", 1)[-1]
+    role_prefix = agent.split("-", 1)[0]
+    role_zh = localize_role_noun(role_prefix, "zh")
+    if role_zh and role_zh != role_prefix:
+        return f"{role_zh} {agent}"
+    return agent
+
+
+def strip_raw_json_diagnostics(raw: str) -> str:
+    """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
+    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
+    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
+    return " ".join(no_term.split()).strip(" :;,-")
+
+
+def summarize_pause_reason(
+    *,
+    state_value: str | None,
+    stop_reason: str | None,
+    task_stop_cause: str | None,
+    task_stop_reason: str | None,
+    language: UiLanguage,
+    paused_at_epoch: float | None = None,
+    now_epoch: float | None = None,
+    auto_resume_enabled: bool = False,
+) -> PauseDiagnostic | None:
+    """Classify and localize why a session is currently paused, stopped, or failed."""
+    if state_value in (None, "running", "unknown"):
+        return None
+    is_zh = language == "zh"
+    raw = " ".join((task_stop_reason or stop_reason or "").split()).strip()
+    lower = raw.lower()
+    clean_raw = strip_raw_json_diagnostics(raw)
+
+    if task_stop_cause == "deadline":
+        title = "运行时间已达上限" if is_zh else "Time budget reached"
+        short = "运行时间已达上限" if is_zh else "Time budget reached"
+        detail = (
+            "已达到设定的运行时间上限。"
+            if is_zh
+            else (clean_raw or "Configured time limit reached.")
+        )
+        return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
+
+    if task_stop_cause == "budget":
+        title = "预算已达上限" if is_zh else "Cost / token budget reached"
+        short = "预算已达上限" if is_zh else "Budget limit reached"
+        detail = (
+            "已达到设定的费用或 Token 上限。"
+            if is_zh
+            else (clean_raw or "Configured cost or token budget reached.")
+        )
+        return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
+
+    if task_stop_cause == "condition":
+        title = "已达标停止" if is_zh else "Stop condition met"
+        return PauseDiagnostic(
+            "condition", "stopped_condition", title, title, clean_raw or title, clean_raw or title
+        )
+
+    if state_value == "completed":
+        title = "任务已完成" if is_zh else "Session completed"
+        msg = (
+            "工作流已正常结项。"
+            if (is_zh and not contains_cjk(clean_raw))
+            else (clean_raw or title)
+        )
+        return PauseDiagnostic("completed", "completed", title, title, msg, msg)
+
+    if "per-harness budget reached" in lower or any(kw in lower for kw in ROLLING_QUOTA_KEYWORDS):
+        member, model = parse_quota_stop_actor_and_model(raw)
+        eta_m = QUOTA_RESET_ETA_RE.search(raw)
+        raw_eta_str = eta_m.group(1) if eta_m else ""
+        init_eta_secs = parse_reset_eta_seconds(raw_eta_str) if raw_eta_str else None
+        reset_due = False
+        auto_resume_ready = False
+        is_user_harness_cap = "per-harness budget reached" in lower
+        effective_eta_secs = (
+            init_eta_secs
+            if init_eta_secs is not None
+            else (
+                DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
+                if (
+                    paused_at_epoch is not None
+                    and paused_at_epoch > 0.0
+                    and not is_user_harness_cap
+                )
+                else None
+            )
+        )
+        if effective_eta_secs is not None and paused_at_epoch is not None and paused_at_epoch > 0.0:
+            now_ts = time.time() if now_epoch is None else now_epoch
+            elapsed = max(0.0, now_ts - paused_at_epoch)
+            rem_secs = effective_eta_secs - elapsed
+            if rem_secs <= 0.0:
+                reset_due = True
+                auto_resume_ready = (
+                    (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS if auto_resume_enabled else False
+                )
+                eta = None
+            else:
+                eta = format_remaining_eta(rem_secs) if init_eta_secs is not None else None
+        else:
+            eta = compact_reset_eta(raw_eta_str) if raw_eta_str else None
+
+        if reset_due:
+            if is_zh:
+                title = "模型额度重置时间已到"
+                short = f"{model} 额度预计已重置" if model else "额度预计已重置"
+                actor_zh = format_member_actor_zh(member)
+                who = (
+                    f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
+                )
+                if auto_resume_enabled:
+                    detail = f"{who} 预计额度重置时间已到，正在自动尝试恢复…"
+                    toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
+                else:
+                    detail = f"{who} 预计额度重置时间已到。"
+                    toast = f"{model or '当前模型'} 预计额度重置时间已到，可恢复运行。"
+            else:
+                title = "Quota reset window reached"
+                short = f"{model} quota reset ready" if model else "Quota reset ready"
+                who = f"{model} on {member}" if (member and model) else (model or "Active model")
+                if auto_resume_enabled:
+                    detail = f"{who} passed its quota reset window; auto-resuming…"
+                    toast = f"{model or 'Active model'} quota reset window reached; resuming…"
+                else:
+                    detail = f"{who} passed its quota reset window."
+                    toast = f"{model or 'Active model'} quota reset window reached."
+            return PauseDiagnostic(
+                "quota",
+                "paused_quota_ready",
+                short,
+                title,
+                detail,
+                toast,
+                exhausted_model=model or None,
+                reset_eta=None,
+                quota_reset_due=True,
+                auto_resume_ready=auto_resume_ready,
+            )
+
+        if is_zh:
+            title = "当前模型额度已用尽"
+            eta_part = f"（约 {eta} 后重置）" if eta else ""
+            short = f"{model} 额度已用尽{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
+            actor_zh = format_member_actor_zh(member)
+            who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
+            detail = f"{who} 达到额度上限{eta_part}。"
+            toast = f"{model or '当前模型'} 额度尚未重置{eta_part}，可换号或切换模型。"
+        else:
+            title = "Model quota reached"
+            eta_part = f" (resets in {eta})" if eta else ""
+            short = (
+                f"{model} quota reached{eta_part}" if model else f"Model quota reached{eta_part}"
+            )
+            who = f"{model} on {member}" if (member and model) else (model or "Active model")
+            detail = f"{who} hit its quota limit{eta_part}."
+            toast = f"Out of quota: {model or 'active model'}{eta_part}."
+        return PauseDiagnostic(
+            "quota",
+            "paused_quota",
+            short,
+            title,
+            detail,
+            toast,
+            exhausted_model=model or None,
+            reset_eta=eta,
+        )
+
+    if any(kw in lower for kw in AUTH_STOP_KEYWORDS):
+        title = "需要完成账号登录" if is_zh else "Sign-in required"
+        detail = (
+            "当前运行后端需要登录授权。" if is_zh else "The active backend requires authentication."
+        )
+        return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
+
+    if (
+        task_stop_cause == "operator"
+        or not raw
+        or lower.startswith(("paused by ", "stopped by user", "paused from ui", "stopped from ui"))
+    ):
+        is_term = task_stop_cause == "operator"
+        tok = "stopped" if is_term else "paused"
+        if is_zh:
+            title = "已手动终止" if is_term else "已暂停"
+            detail = "会话已手动终止。" if is_term else "会话处于暂停待命状态。"
+        else:
+            title = "Terminated" if is_term else "Paused"
+            detail = "Session terminated by operator." if is_term else "Session is paused."
+        return PauseDiagnostic("operator", tok, title, title, detail, detail)
+
+    if any(
+        kw in lower
+        for kw in (
+            "server_not_running",
+            "turn interrupted",
+            "failed to submit",
+            "connection reset",
+            "broken pipe",
+        )
+    ):
+        sidebar_tok = "interrupted" if state_value == "interrupted" else "paused_fault"
+        if is_zh:
+            title = "终端连接曾中断"
+            detail = "终端重连期间中断了当前轮次，已完成节点与检查点均完好保留。"
+        else:
+            title = "Workspace connection interrupted"
+            detail = "An in-flight agent turn was interrupted on terminal disconnect; checkpoints are intact."
+        return PauseDiagnostic("fault", sidebar_tok, title, title, detail, detail)
+
+    sidebar_tok = (
+        "failed"
+        if state_value == "failed"
+        else ("interrupted" if state_value == "interrupted" else "paused_fault")
+    )
+    title = "运行异常暂停" if is_zh else "Paused on runtime error"
+    short_raw = clean_raw if len(clean_raw) <= 56 else f"{clean_raw[:53]}..."
+    short = (f"{title}：{short_raw}" if is_zh else f"{title}: {short_raw}") if short_raw else title
+    if is_zh:
+        if clean_raw and contains_cjk(clean_raw):
+            detail = f"{clean_raw}（检查点已保存）。"
+        elif clean_raw:
+            detail = f"异常原因：{clean_raw}（检查点已保存）。"
+        else:
+            detail = "运行过程中遇到临时异常，检查点已保存。"
+    else:
+        detail = f"{clean_raw} (checkpoint saved)." if clean_raw else "Paused on runtime error."
+    return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)

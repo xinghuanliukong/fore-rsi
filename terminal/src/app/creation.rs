@@ -322,6 +322,60 @@ impl App {
         self.pane_info(ws_idx, tab.root_pane)
     }
 
+    pub(crate) fn dormant_pane_snapshot(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<(&crate::terminal::TerminalState, &str, ratatui::layout::Rect)> {
+        let terminal_id = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id))
+            .map(|p| &p.attached_terminal_id)?;
+        let terminal = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .filter(|t| t.dormant && t.restore_error.is_none())?;
+        let raw = terminal.effective_dormant_text().unwrap_or("");
+        let pane_area = terminal
+            .dormant_inner_rect()
+            .or_else(|| {
+                self.state
+                    .view
+                    .pane_infos
+                    .iter()
+                    .find(|info| info.id == pane_id)
+                    .map(|info| {
+                        ratatui::layout::Rect::new(
+                            info.inner_rect.x,
+                            info.inner_rect.y,
+                            info.inner_rect
+                                .width
+                                .saturating_add(u16::from(info.scrollbar_rect.is_some())),
+                            info.inner_rect.height,
+                        )
+                    })
+                    .filter(|rect| rect.width > 0 && rect.height > 0)
+            })
+            .unwrap_or_else(|| {
+                let area = self.state.new_pane_area();
+                if area.width > 0 && area.height > 0 {
+                    area
+                } else {
+                    ratatui::layout::Rect::new(0, 0, 80, 24)
+                }
+            });
+        let (inner_rect, _, _) = crate::ui::dormant_pane_layout_and_metrics(
+            raw,
+            pane_area,
+            self.state.pane_scrollbars,
+            terminal.dormant_scroll_offset,
+        );
+        Some((terminal, raw, inner_rect))
+    }
+
     pub(super) fn pane_info(
         &self,
         ws_idx: usize,
@@ -333,27 +387,7 @@ impl App {
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
             .and_then(|runtime| runtime.scroll_metrics())
             .or_else(|| {
-                let terminal_id = self
-                    .state
-                    .workspaces
-                    .get(ws_idx)
-                    .and_then(|ws| ws.pane_state(pane_id))
-                    .map(|p| &p.attached_terminal_id)?;
-                let terminal = self
-                    .state
-                    .terminals
-                    .get(terminal_id)
-                    .filter(|t| t.dormant && t.restore_error.is_none())?;
-                let raw = terminal.dormant_text.as_deref()?;
-                let inner_rect = self
-                    .state
-                    .view
-                    .pane_infos
-                    .iter()
-                    .find(|info| info.id == pane_id)
-                    .map(|info| info.inner_rect)
-                    .filter(|rect| rect.width > 0 && rect.height > 0)
-                    .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 80, 24));
+                let (terminal, raw, inner_rect) = self.dormant_pane_snapshot(ws_idx, pane_id)?;
                 let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
                     raw,
                     inner_rect,

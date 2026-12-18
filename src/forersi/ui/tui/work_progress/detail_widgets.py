@@ -10,17 +10,33 @@ import unicodedata
 from pathlib import Path
 from typing import ClassVar
 
-from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
-from rich.markdown import CodeBlock, Heading, Markdown
+from rich.cells import cell_len, chop_cells
+from rich.console import (
+    Console,
+    ConsoleOptions,
+    JustifyMethod,
+    OverflowMethod,
+    RenderableType,
+    RenderResult,
+)
+from rich.containers import Lines
+from rich.markdown import CodeBlock, Heading, Markdown, MarkdownContext, MarkdownElement, Paragraph
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
-from rich.text import Text
+from rich.text import Text, TextType
 from textual import events
 from textual.content import Content
 from textual.geometry import Size
 from textual.selection import Selection
 from textual.widgets import Static
+
+from forersi.utils.math_text import (
+    CODE_SPAN_OR_FENCE_RE,
+    clean_inline_latex,
+    render_latex_math,
+    render_markdown_math,
+)
 
 from .i18n import COLOR_BLUE
 
@@ -30,25 +46,34 @@ __all__ = [
     "CleanCodeBlock",
     "CleanHeading",
     "CleanMarkdown",
+    "CleanParagraph",
     "DisclosureBody",
     "MaxWidthBlock",
     "OverviewNoteBlock",
+    "ProseText",
     "SelectableBody",
     "clean_goal_display",
+    "clean_inline_latex",
     "display_cell_len",
+    "divide_cjk_line",
+    "format_inline_code_title",
     "format_metric_column_header",
     "format_overview_number",
+    "normalize_prose_markdown",
     "read_companion_preview",
     "read_document",
+    "render_latex_math",
+    "render_markdown_math",
     "renderable_to_selectable_text",
     "section_heading",
     "split_balanced_chunks",
+    "split_markdown_h2_sections",
     "strip_markdown_inline",
     "summarize_goal_preview",
     "summarize_lead_text",
 ]
 
-PROSE_MAX_WIDTH = 96
+PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
 
 
@@ -62,37 +87,46 @@ class SelectableBody(Static):
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
+        self.visual_cache: dict[int, tuple[Content, int]] = {}
 
     def set_renderable(self, renderable: RenderableType) -> None:
         """Store `renderable`, invalidate cached visual strips, and trigger layout refresh."""
         self.raw_renderable = renderable
         self.cached_width = -1
         self.cached_visual = None
+        self.visual_cache.clear()
         self.refresh(layout=True)
 
     def on_resize(self, event: events.Resize) -> None:
         """Re-wrap `self.raw_renderable` whenever the container width changes."""
         if event.size.width > 0 and event.size.width != self.cached_width:
-            self.cached_visual = None
             self.refresh(layout=True)
 
     def on_show(self) -> None:
         """Re-wrap `self.raw_renderable` if the terminal resized while this tab was hidden."""
         if self.content_size.width > 0 and self.content_size.width != self.cached_width:
-            self.cached_visual = None
             self.refresh(layout=True)
 
     def ensure_visual(self, width: int) -> Content:
-        """Render `self.raw_renderable` into a `Content` visual at `width` if not cached."""
+        """Render `self.raw_renderable` into a `Content` visual at `width`, caching +/-1 scrollbar widths."""
         target_width = max(20, width)
-        if self.cached_visual is None or target_width != self.cached_width:
+        hit = self.visual_cache.get(target_width)
+        if hit is not None:
+            self.cached_visual, self.cached_lines = hit
             self.cached_width = target_width
-            rendered = renderable_to_selectable_text(
-                self.app.console, self.raw_renderable, target_width
-            )
-            self.cached_lines = rendered.plain.count("\n") + 1
-            self.cached_visual = Content.from_rich_text(rendered, console=self.app.console)
-        return self.cached_visual
+            return self.cached_visual
+        rendered = renderable_to_selectable_text(
+            self.app.console, self.raw_renderable, target_width
+        )
+        line_count = rendered.plain.count("\n") + 1
+        visual = Content.from_rich_text(rendered, console=self.app.console)
+        if len(self.visual_cache) >= 3:
+            self.visual_cache.pop(next(iter(self.visual_cache)))
+        self.visual_cache[target_width] = (visual, line_count)
+        self.cached_width = target_width
+        self.cached_lines = line_count
+        self.cached_visual = visual
+        return visual
 
     def render(self) -> Content:
         """Return the current width-wrapped `Content` visual with selection offsets intact."""
@@ -107,7 +141,11 @@ class SelectableBody(Static):
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
         """Extract mouse-selected characters from the rendered `Content` visual."""
         width = self.content_size.width or max(20, self.app.size.width - 4)
-        return selection.extract(str(self.ensure_visual(width))), "\n"
+        extracted = selection.extract(str(self.ensure_visual(width)))
+        cleaned = "\n".join(
+            "" if not line.strip() else line.rstrip() for line in extracted.splitlines()
+        )
+        return cleaned, "\n"
 
 
 class MaxWidthBlock:
@@ -117,23 +155,28 @@ class MaxWidthBlock:
         self,
         renderable: RenderableType,
         *,
-        max_width: int = PROSE_MAX_WIDTH,
+        max_width: int | None = PROSE_MAX_WIDTH,
         indent: str = "",
     ) -> None:
-        """Bind `renderable`, maximum total width, and optional left `indent`."""
+        """Bind `renderable`, optional maximum total width (`None` for full width), and `indent`."""
         self.renderable = renderable
         self.max_width = max_width
         self.indent = indent
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        """Yield wrapped lines capped at `self.max_width`."""
-        effective = min(options.max_width, self.max_width)
+        """Yield wrapped lines capped at `self.max_width` (or `options.max_width` when `None`)."""
+        effective = (
+            options.max_width if self.max_width is None else min(options.max_width, self.max_width)
+        )
         inner_width = max(16, effective - len(self.indent))
         prefix = Segment(self.indent) if self.indent else None
         newline = Segment.line()
-        for line in console.render_lines(
-            self.renderable, options.update_width(inner_width), pad=False
-        ):
+        lines = console.render_lines(self.renderable, options.update_width(inner_width), pad=False)
+        while lines and not any(segment.text.strip() for segment in lines[0]):
+            lines.pop(0)
+        while lines and not any(segment.text.strip() for segment in lines[-1]):
+            lines.pop()
+        for line in lines:
             if prefix is not None:
                 yield prefix
             yield from line
@@ -141,19 +184,27 @@ class MaxWidthBlock:
 
 
 class OverviewNoteBlock:
-    """Render an exploration's concise takeaway indented behind a subtle `     │ ` rail."""
+    """Render an exploration's concise takeaway or callout behind a left vertical rail."""
 
-    def __init__(self, renderable: RenderableType, *, max_width: int = PROSE_MAX_WIDTH) -> None:
-        """Bind `renderable` and maximum total line width."""
+    def __init__(
+        self,
+        renderable: RenderableType,
+        *,
+        max_width: int = PROSE_MAX_WIDTH,
+        rail_text: str = "     │ ",
+        rail_style: Style | None = None,
+    ) -> None:
+        """Bind `renderable`, rail prefix/style, and maximum total line width."""
         self.renderable = renderable
         self.max_width = max_width
+        self.rail_text = rail_text
+        self.rail_style = rail_style if rail_style is not None else Style(dim=True)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        """Yield lines prefixed with `     │ ` and capped at `self.max_width`."""
-        rail_text = "     │ "
+        """Yield lines prefixed with `self.rail_text` and capped at `self.max_width`."""
         effective = min(options.max_width, self.max_width)
-        inner_width = max(16, effective - len(rail_text))
-        rail = Segment(rail_text, Style(dim=True))
+        inner_width = max(16, effective - cell_len(self.rail_text))
+        rail = Segment(self.rail_text, self.rail_style)
         newline = Segment.line()
         for line in console.render_lines(
             self.renderable, options.update_width(inner_width), pad=False
@@ -166,20 +217,45 @@ class OverviewNoteBlock:
 class DisclosureBody:
     """Render an expanded collapsible body inside a quiet `  │ ` left vertical guide rail."""
 
-    def __init__(self, renderable: RenderableType) -> None:
-        """Wrap `renderable` so its rendered lines are indented behind a dim vertical bar."""
+    def __init__(
+        self,
+        renderable: RenderableType,
+        *,
+        max_width: int | None = None,
+        cache_key: tuple[object, ...] | None = None,
+        cache_store: dict[tuple[object, ...], list[list[Segment]]] | None = None,
+    ) -> None:
+        """Wrap `renderable` behind a dim rail, optionally caching rendered segment lines."""
         self.renderable = renderable
+        self.max_width = max_width
+        self.cache_key = cache_key
+        self.cache_store = cache_store
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield trimmed lines of `self.renderable` prefixed with `  │ `."""
-        inner_width = max(12, options.max_width - 4)
-        lines = console.render_lines(
-            self.renderable, options.update_width(inner_width), pad=False
+        effective_outer = (
+            options.max_width if self.max_width is None else min(options.max_width, self.max_width)
         )
-        while lines and not any(segment.text.strip() for segment in lines[0]):
-            lines.pop(0)
-        while lines and not any(segment.text.strip() for segment in lines[-1]):
-            lines.pop()
+        inner_width = max(12, effective_outer - 4)
+        full_key = (*self.cache_key, inner_width) if self.cache_key is not None else None
+        lines: list[list[Segment]] | None = (
+            self.cache_store.get(full_key)
+            if (full_key is not None and self.cache_store is not None)
+            else None
+        )
+        if lines is None:
+            rendered = console.render_lines(
+                self.renderable, options.update_width(inner_width), pad=False
+            )
+            while rendered and not any(segment.text.strip() for segment in rendered[0]):
+                rendered.pop(0)
+            while rendered and not any(segment.text.strip() for segment in rendered[-1]):
+                rendered.pop()
+            lines = rendered
+            if full_key is not None and self.cache_store is not None:
+                if len(self.cache_store) >= 128:
+                    self.cache_store.pop(next(iter(self.cache_store)))
+                self.cache_store[full_key] = lines
         rail = Segment("  │ ", Style(dim=True))
         newline = Segment.line()
         for line in lines:
@@ -210,21 +286,157 @@ class CleanCodeBlock(CodeBlock):
             yield newline
 
 
+CJK_WORD_UNIT_RE = re.compile(
+    r"\s*(?:"
+    r"[（《【「『“‘]*"
+    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+    r"[，。、；：！？）》】」』”’…—·]*"
+    r"|"
+    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
+    r"[，。、；：！？）》】」』”’…]*"
+    r")\s*"
+)
+
+
+def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
+    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
+    if width <= 1 or not text:
+        return []
+    breaks: list[int] = []
+    cell_offset = 0
+    pos = 0
+    while match := CJK_WORD_UNIT_RE.match(text, pos):
+        start, end = match.span()
+        token = match.group(0)
+        pos = end
+        stripped_len = cell_len(token.rstrip())
+        full_len = cell_len(token)
+        if cell_offset + stripped_len <= width:
+            cell_offset += full_len
+            continue
+        if stripped_len > width:
+            if fold:
+                if cell_offset and start:
+                    breaks.append(start)
+                chunks = chop_cells(token, width=width)
+                offset = start
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0 and offset:
+                        breaks.append(offset)
+                    if idx == len(chunks) - 1:
+                        cell_offset = cell_len(chunk)
+                    else:
+                        offset += len(chunk)
+            else:
+                if start:
+                    breaks.append(start)
+                cell_offset = full_len
+        elif cell_offset and start:
+            breaks.append(start)
+            cell_offset = full_len
+        else:
+            cell_offset += full_len
+    return breaks
+
+
+class ProseText(Text):
+    """`rich.text.Text` subclass wrapping mixed Chinese and English prose smoothly at full width."""
+
+    def wrap(
+        self,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        """Wrap lines using CJK-kinsoku break units so mixed technical prose leaves no gaps."""
+        wrap_justify: JustifyMethod = justify or self.justify or "left"
+        wrap_overflow: OverflowMethod = overflow or self.overflow or "fold"
+        effective_no_wrap = (
+            (self.no_wrap if no_wrap is None else no_wrap) or False or overflow == "ignore"
+        )
+        lines = Lines()
+        for line in self.split(allow_blank=True):
+            if "\t" in line.plain:
+                line.expand_tabs(tab_size)
+            if effective_no_wrap:
+                if overflow == "ignore":
+                    lines.append(line)
+                    continue
+                new_lines = Lines([line])
+            else:
+                offsets = divide_cjk_line(line.plain, width, fold=wrap_overflow == "fold")
+                new_lines = line.divide(offsets)
+                for subline in new_lines:
+                    subline.rstrip_end(width)
+            new_lines.justify(
+                console,
+                width,
+                justify=wrap_justify,
+                overflow=wrap_overflow,
+            )
+            lines.extend(new_lines)
+        return lines
+
+
+class CleanParagraph(Paragraph):
+    """Markdown paragraph using `ProseText` for natural CJK + Latin wrapping."""
+
+    def on_enter(self, context: MarkdownContext) -> None:
+        """Bind a left-aligned `ProseText` buffer on paragraph entry."""
+        self.style = context.enter_style(self.style_name)
+        self.text = ProseText(justify="left")
+
+    def on_text(self, context: MarkdownContext, text: TextType) -> None:
+        """Append inline text runs with active Markdown span styling."""
+        self.text.append(text, context.current_style if isinstance(text, str) else None)
+
+
 class CleanHeading(Heading):
     """Left-align all Markdown heading levels (`h1`–`h6`) without centered banners."""
 
-    LEVEL_ALIGN: ClassVar[dict[str, str]] = {}
+    LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {}
+
+    def on_enter(self, context: MarkdownContext) -> None:
+        """Bind a left-aligned `ProseText` buffer on heading entry."""
+        self.style = context.enter_style(self.style_name)
+        self.text = ProseText(justify="left")
 
 
 class CleanMarkdown(Markdown):
-    """Markdown renderer avoiding centered H1 banners and forced black code backgrounds."""
+    """Markdown renderer with Unicode math, CJK-aware wrapping, left headings, and native code rails."""
 
-    elements: ClassVar[dict[str, type]] = {
+    elements: ClassVar[dict[str, type[MarkdownElement]]] = {
         **Markdown.elements,
+        "paragraph_open": CleanParagraph,
         "heading_open": CleanHeading,
         "fence": CleanCodeBlock,
         "code_block": CleanCodeBlock,
     }
+
+    def __init__(
+        self,
+        markup: str,
+        code_theme: str = "monokai",
+        justify: JustifyMethod | None = None,
+        style: str | Style = "none",
+        hyperlinks: bool = True,
+        inline_code_lexer: str | None = None,
+        inline_code_theme: str | None = None,
+    ) -> None:
+        """Pre-render display and inline LaTeX math outside code fences before parsing Markdown."""
+        super().__init__(
+            render_markdown_math(markup),
+            code_theme=code_theme,
+            justify=justify,
+            style=style,
+            hyperlinks=hyperlinks,
+            inline_code_lexer=inline_code_lexer,
+            inline_code_theme=inline_code_theme,
+        )
 
 
 def section_heading(title: str, subtitle: str = "") -> Text:
@@ -285,9 +497,57 @@ def summarize_lead_text(text: str, max_cells: int) -> tuple[str, bool]:
     return "".join(chars).rstrip() + "…", True
 
 
+def normalize_prose_markdown(text: str) -> str:
+    """Unescape literal `\\n` and `\\\"` sequences outside inline backticks and fenced code blocks."""
+    if not text or ("\\n" not in text and '\\"' not in text):
+        return text
+    parts = CODE_SPAN_OR_FENCE_RE.split(text)
+    normalized: list[str] = []
+    has_escaped_newline = "\\n" in text
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            normalized.append(chunk)
+        else:
+            updated = chunk.replace("\\r\\n", "\n").replace("\\n", "\n")
+            if has_escaped_newline:
+                updated = updated.replace('\\"', '"')
+            normalized.append(updated)
+    return "".join(normalized)
+
+
+MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def format_inline_code_title(
+    title: str,
+    *,
+    base_style: Style,
+    code_style: Style | None = None,
+) -> Text:
+    """Format an inline title, converting `$...$` math and styling `` `code` `` spans cleanly."""
+    cleaned = clean_inline_latex(MARKDOWN_EMPH_RE.sub(r"\2", MARKDOWN_LINK_RE.sub(r"\1", title)))
+    out = Text()
+    effective_code_style = code_style or base_style
+    pos = 0
+    for match in INLINE_CODE_SPAN_RE.finditer(cleaned):
+        if match.start() > pos:
+            out.append(cleaned[pos : match.start()], style=base_style)
+        out.append(match.group(1), style=effective_code_style)
+        pos = match.end()
+    if pos < len(cleaned):
+        out.append(cleaned[pos:], style=base_style)
+    return out
+
+
 def strip_markdown_inline(text: str) -> str:
-    """Strip noisy leading Markdown list markers and backticks for compact 1-line previews."""
-    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", text.strip())
+    """Strip Markdown list/emphasis/link syntax, backticks, and inline LaTeX for clean previews."""
+    expanded = normalize_prose_markdown(text)
+    cleaned = re.sub(r"(?:^|\n)\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", " ", expanded.strip())
+    cleaned = MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    cleaned = clean_inline_latex(cleaned)
     return " ".join(cleaned.replace("`", "").split())
 
 
@@ -321,15 +581,31 @@ def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
     return chunks
 
 
-def format_metric_column_header(metric: str, short_unit: str, arrow: str) -> str:
-    """Format a compact <=2-line benchmark column header (`metric\\n(unit) ↑`)."""
+def format_metric_column_header(
+    metric: str,
+    short_unit: str,
+    arrow: str,
+    *,
+    is_zh: bool = False,
+) -> str:
+    """Format a clean <=2-line benchmark column header (`输出吞吐量\\n(tok/s) ↑`)."""
+    from forersi.reporting.chart_layout import localize_metric_identifier
+
     unit_suffix = f"({short_unit}) {arrow}" if short_unit else arrow
-    if len(metric) <= 24 or "_" not in metric:
-        return f"{metric}\n{unit_suffix}"
-    mid = len(metric) // 2
-    splits = [idx for idx, ch in enumerate(metric) if ch == "_"]
+    cleaned = metric.strip()
+    if is_zh:
+        zh_title = localize_metric_identifier(cleaned, is_zh=True)
+        return f"{zh_title}\n{unit_suffix}"
+    if "_" not in cleaned:
+        return f"{cleaned}\n{unit_suffix}"
+    words = [part for part in cleaned.split("_") if part]
+    humanized = " ".join(words)
+    if len(humanized) <= 18 or len(words) <= 1:
+        return f"{humanized}\n{unit_suffix}"
+    mid = len(humanized) // 2
+    splits = [idx for idx, ch in enumerate(humanized) if ch == " "]
     best = min(splits, key=lambda idx: abs(idx - mid))
-    return f"{metric[:best]}_\n{metric[best + 1 :]} {unit_suffix}"
+    return f"{humanized[:best]}\n{humanized[best + 1 :]} {unit_suffix}"
 
 
 def renderable_to_selectable_text(
@@ -338,7 +614,11 @@ def renderable_to_selectable_text(
     width: int,
 ) -> Text:
     """Flatten `renderable` at `width` into a `rich.text.Text` preserving styles and `@click` meta."""
-    if isinstance(renderable, Text) and "\n" not in renderable.plain and renderable.cell_len <= width:
+    if (
+        isinstance(renderable, Text)
+        and "\n" not in renderable.plain
+        and renderable.cell_len <= width
+    ):
         return renderable
     lines = console.render_lines(
         renderable, console.options.update_width(max(20, width)), pad=False
@@ -347,19 +627,58 @@ def renderable_to_selectable_text(
     for line_idx, segments in enumerate(lines):
         if line_idx:
             output.append("\n")
+        wrote_chars = False
         for segment in segments:
             if segment.control:
                 continue
-            output.append(segment.text, style=segment.style)
+            if segment.text:
+                wrote_chars = True
+                output.append(segment.text, style=segment.style)
+        if not wrote_chars:
+            # Keep a 1-space cell on blank spacer rows so Textual's compositor always resolves a line offset.
+            output.append(" ")
     return output
+
+
+def split_markdown_h2_sections(source: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split Markdown `source` outside fenced code blocks into `(preamble, [(h2_title, body), ...])`."""
+    normalized = normalize_prose_markdown(source).lstrip("\ufeff").strip()
+    if not normalized:
+        return ("", [])
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    in_fence = False
+    fence_marker = ""
+    for raw_line in normalized.splitlines():
+        stripped = raw_line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+        if not in_fence and (h2_match := re.match(r"^##[ \t]+(.+)$", raw_line.strip())):
+            sections.append((h2_match.group(1).strip(), []))
+            continue
+        if sections:
+            sections[-1][1].append(raw_line)
+        else:
+            preamble_lines.append(raw_line)
+    return (
+        "\n".join(preamble_lines).strip(),
+        [(title, "\n".join(body_lines).strip()) for title, body_lines in sections],
+    )
 
 
 def clean_goal_display(goal: str) -> str:
     """Strip parenthesized commit SHAs (`(297e54fd...)`) from `goal` for clean Overview reading."""
+    expanded = normalize_prose_markdown(goal)
     cleaned = re.sub(
         r"([0-9A-Za-z])\s*[（(][0-9a-fA-F]{12,40}[)）]\s*(?=[\u4e00-\u9fff])",
         r"\1 ",
-        goal,
+        expanded,
     )
     return re.sub(r"\s*[（(][0-9a-fA-F]{12,40}[)）]", "", cleaned).strip()
 

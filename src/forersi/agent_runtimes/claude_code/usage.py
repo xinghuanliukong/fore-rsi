@@ -45,7 +45,11 @@ def collect_claude_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is not None and parsed[2] in ("session", "history-sessions"):
+        if (
+            parsed is not None
+            and parsed[2] is not None
+            and (parsed[2] in ("session", "history-sessions") or parsed[2].endswith(".session"))
+        ):
             ext = parsed[2]
             stem = entry.name[: -(len(ext) + 1)]
             stems[stem] = (parsed[0], parsed[1])
@@ -103,6 +107,12 @@ def collect_single_claude_member(
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
             if isinstance(raw_binding, dict):
                 bindings.append(raw_binding)
+    scope_entries = tuple(sorted(claude_dir.glob(f"{member_stem}.scope-*.session")))
+    for scope_entry in scope_entries:
+        with suppress(OSError, ValueError):
+            raw_scope = json.loads(scope_entry.read_text(encoding="utf-8"))
+            if isinstance(raw_scope, dict):
+                bindings.append(raw_scope)
 
     agent_proj_dir = claude_dir / "projects" / "agents" / member_stem
     seen_root_paths: set[Path] = set()
@@ -147,6 +157,7 @@ def collect_single_claude_member(
         entry,
         stat_sig(entry),
         stat_sig(history_entry),
+        tuple((sf, stat_sig(sf)) for sf in scope_entries),
         tuple((p, stat_sig(p)) for p in root_transcripts),
         tuple((p, stat_sig(p)) for p in subagent_transcripts),
         role,
@@ -170,11 +181,8 @@ def collect_single_claude_member(
     for record, msg in responses.values():
         usage = msg["usage"]
         assert isinstance(usage, dict)
-        raw_cost = (
-            float(record["costUSD"])
-            if isinstance(record.get("costUSD"), (int, float))
-            else None
-        )
+        cost_val = record.get("costUSD")
+        raw_cost = float(cost_val) if isinstance(cost_val, int | float) else None
         model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
         acc.add_call(
             model_str,
@@ -200,7 +208,11 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
         binding = json.loads(session_entry.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    if not isinstance(binding, dict) or not isinstance(conv_id := binding.get("id"), str) or not conv_id:
+    if (
+        not isinstance(binding, dict)
+        or not isinstance(conv_id := binding.get("id"), str)
+        or not conv_id
+    ):
         return 0
     owned = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
     link = binding.get("transcript_link")

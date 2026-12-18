@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI CLI Reference
 
 English | [简体中文](cli_zh.md)
@@ -7,11 +12,14 @@ Reference for `forersi` commands, options, exit codes, and session files. For ta
 ## Synopsis
 
 ```text
+forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
-forersi [LOGGING_OPTIONS] [--output-dir PATH] list
-forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] [--archive PATH] export --session NAME
+forersi [LOGGING_OPTIONS] [--output-dir PATH] [--cache-dir PATH] [--session NAME] import --archive PATH
 forersi -h | --help
 forersi --version
 ```
@@ -30,16 +38,16 @@ forersi --session sglang-throughput
 
 # Explicitly start a new inference session with backend, model, and task file (requires an unused session name)
 forersi run --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 
 # Start a fresh session with one or more prior sessions visible as read-only references
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-throughput sglang-baseline-exp \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput.md
+  --task tasks/inference/sglang-throughput.md
 ```
 
 - Requires an interactive terminal (`stdin` and `stdout` connected to a TTY) unless `--detach` is passed. With `--detach`, ForeRSI starts the session's terminal server and workflow host in the background (requiring pre-configured non-interactive backend credentials), prints the started session path to `stdout`, and returns immediately without attaching a foreground UI—also safe to run from automation scripts or an outer `--workflow rsi-default` session.
@@ -124,6 +132,42 @@ forersi delete --session sglang-throughput
 - Also cleans up sessions that exist on only the workflow side or only the terminal side. If workflow shutdown fails, retains the session directory and storage binding.
 - Preserves reusable assets in `--cache-dir`, project files outside `<output-dir>/<session>/`, and personal agent CLI settings and conversation history created outside ForeRSI.
 
+### `export` and `import`
+
+Package a session directory into a self-contained `.forersi.tar.gz` archive or import a relocated archive onto another machine:
+
+```bash
+# Package a portable archive on Machine A (defaults to ./<session>.forersi.tar.gz)
+forersi export --session sglang-throughput --archive sglang-throughput.forersi.tar.gz
+
+# Unpack, rebase paths, and register the session on Machine B, then continue
+forersi import --archive sglang-throughput.forersi.tar.gz
+forersi resume --session sglang-throughput
+```
+
+- `export` snapshots any external task Markdown file and external directory-based workflow specification inside `<session>/runtime/` before creating the `.tar.gz` bundle, omitting host-local locks, sockets, and transient stop/resume request markers.
+- `import` validates archive paths, extracts into `<output-dir>/<session>/` (or `--session NEW_NAME` when renaming on import), rebases saved task/workflow/cache/subworkflow/SQLite workspace paths and Git worktree metadata to the destination host, rotates unreachable source-host CLI thread IDs into `.history-ids` while preserving full transcripts and token usage, and registers the session in `sessions.sqlite3`.
+- Copying `<output-dir>/<session>/` directly across machines via `rsync` or `scp` also triggers the same automatic path, SQLite workspace, and Git metadata rebasing on the next `forersi --session NAME`, `forersi resume --session NAME`, or `--reference NAME` invocation (`forersi list` inspects sessions read-only without mutating files on disk).
+
+### Remote server monitoring with `--ssh`
+
+Monitor and control a session running on a remote SSH host while rendering the full `Work progress` workspace locally on your machine:
+
+```bash
+# List sessions registered on a remote GPU server
+forersi list --ssh user@gpu-server
+
+# Stream compact session deltas over SSH and render Work progress locally
+forersi --ssh user@gpu-server --session sglang-throughput
+
+# Resume or stop a remote session from your local machine
+forersi resume --ssh user@gpu-server --detach --session sglang-throughput
+forersi stop --ssh user@gpu-server --session sglang-throughput
+```
+
+- Uses a single persistent `ssh` stdio stream without opening server ports or installing extra daemons, transferring compressed JSON/Markdown deltas, atomic SQLite snapshots of `explorations/lineage.sqlite3`, and tail-bounded agent transcripts into `<user-state-dir>/remote_sessions/`.
+- Renders `Work progress`, interactive 2D graphs, high-DPI Matplotlib PNG charts, and saved member transcripts natively on your local terminal, and forwards local `Pause`, `Terminate`, `Resume`, budget updates, and quota auto-resume preferences back to the remote session. Detaching or closing the local viewer leaves the remote server workflow running.
+
 ## Options
 
 ### General and session options
@@ -132,25 +176,29 @@ forersi delete --session sglang-throughput
 | --- | --- | --- |
 | `-h`, `--help` | — | Print CLI usage and exit with code `0` |
 | `--version` | — | Print `forersi <version>` to `stdout` and exit with code `0` |
-| `--session STR` | `default` (required for `stop` and `delete`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
+| `--session STR` | `default` (required for `stop`, `delete`, and `export`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
+| `--ssh HOST` | — | Remote SSH target (`[user@]host` or SSH config alias) whose session data is streamed incrementally and rendered locally (supported by default view, `list`, `resume`, and `stop`) |
+| `--archive PATH` | `./<session>.forersi.tar.gz` on `export` (required for `import`) | Portable `.tar.gz` bundle path read by `forersi import` or written by `forersi export` |
 | `--output-dir PATH` | `./outputs` | Root directory for per-session deliverables and runtime state (`<output-dir>/<session>/`) and unbound `list` scans. Relative paths resolve from the current Git repository root (or working directory outside Git). Once created, each session name stays bound to its original output directory for the current user |
-| `--cache-dir PATH` | `./cache` | Shared reusable cache root across branches and sessions (`repos/`, `build/`, `envs/`, `workflows/<workflow>/`). Accepted on new runs and `resume`; preserved when deleting a session |
-| `--detach` | `false` | Launch or resume the session's terminal server and workflow host in the background without attaching a foreground TUI (`run`, default new-session launch, and `resume` only; rejected by `list`, `stop`, and `delete`, and requires `forersi resume --detach --session NAME` when targeting an existing session) |
+| `--cache-dir PATH` | `./cache` | Shared reusable cache root across branches and sessions (`repos/`, `build/`, `envs/`, `workflows/<workflow>/`). Accepted on new runs, `resume`, and `import`; preserved when deleting a session |
+| `--detach` | `false` | Launch or resume the session's terminal server and workflow host in the background without attaching a foreground TUI (`run`, default new-session launch, and `resume` only; rejected by `list`, `stop`, `delete`, `export`, and `import`, and requires `forersi resume --detach --session NAME` when targeting an existing session) |
 
 ### Workflow options
 
-`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
+`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, `--elastic-slots`, `--auto-resume-on-quota-reset`, and `--cache-dir` also work with `resume` to override saved settings (`--cache-dir` is also accepted on `import`). Passing workflow options with `list`, `stop`, `delete`, `export`, or `import` exits with code `2`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, or `rsi-default`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | Self-declared built-in workflow (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, or `sidecar-knowledge`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can seed `#0` directly from the strongest compatible node (reconstructing reclaimed checkouts from `workspace.patch` when needed without re-running `#0` benchmarks), adopt complementary `mature` frontier nodes and `knowledge_base/` entries, or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
-| `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
+| `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `task-default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |
 | `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |
-| `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `default` |
+| `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `task-default` |
+| `--elastic-slots` | `false` | Allow role pools whose members passively wait on downstream work to open elastic slots up to `2 * quota` (can also be overridden per team via `agent_team.elastic_slots` or per role via `AgentAllocation.elastic_slots`) |
+| `--auto-resume-on-quota-reset` | `false` | Automatically resume a quota-paused session once the model's rolling quota reset window arrives (`--no-auto-resume-on-quota-reset` keeps it disabled so fresh quota is never consumed unattended; also toggleable live in Accounts & budgets or via `constraints.auto_resume_on_quota_reset`) |
 
 ### Logging options
 
@@ -165,8 +213,8 @@ forersi delete --session sglang-throughput
 | Code | Condition |
 | --- | --- |
 | `0` | Command succeeded, or `--help` / `--version` completed |
-| `1` | Runtime or shutdown error, cancelled sign-in or workspace trust, concurrent session lock conflict, unknown session on `stop`/`delete`, or multiple failed native subprocesses |
-| `2` | CLI usage or validation error: invalid flag, incompatible command/option combination, missing `--task` file, invalid `--workflow` or `--harness`, non-interactive terminal when opening a session, or existing workflow session on `run` |
+| `1` | Runtime or shutdown error, cancelled sign-in or workspace trust, concurrent session lock conflict, unknown session on `stop`/`delete`/`export`, missing or unsafe archive or existing session collision on `import`, or multiple failed native subprocesses |
+| `2` | CLI usage or validation error: invalid flag, incompatible command/option combination, missing `--archive` on `import` or `--session` on `export`, missing `--task` file, invalid `--workflow` or `--harness`, non-interactive terminal when opening a session, or existing workflow session on `run` |
 | `130` / `128 + N` | Interrupted by `Ctrl+C` (`SIGINT`, `130`) or terminated by signal `N` (`SIGTERM`, `SIGHUP`, `SIGBREAK`) |
 | Subprocess code | Exit status propagated from a single failed native subprocess |
 
@@ -197,6 +245,9 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 │   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
+├── subworkflows/
+│   ├── sidecar-checker/
+│   └── sidecar-watchdog/
 ├── watchdog/
 │   ├── published.json
 │   └── <watchdog>-review-<n>.md
@@ -225,12 +276,13 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 
 | Path | Contents |
 | --- | --- |
-| `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
-| `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
-| `explorations/lineage.sqlite3` | SQLite database backing the exploration graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop exploration graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`default` workflow) |
+| `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`task-default` workflow) |
+| `report_assets/` | Generated PNG milestone and search charts (`task-default` workflow) |
+| `explorations/lineage.sqlite3` | SQLite database backing the exploration graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop exploration graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`task-default` workflow) |
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
-| `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
+| `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`task-default` workflow) |
+| `subworkflows/` | Companion sidecar (`sidecar-checker`, `sidecar-watchdog`) and child subworkflow sessions mounted inside the parent session |
 | `watchdog/` | `published.json` index and Watchdog Markdown review files (`<watchdog>-review-<n>.md`) |
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |

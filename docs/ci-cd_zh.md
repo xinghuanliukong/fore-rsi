@@ -25,7 +25,7 @@ uv run --no-sync python scripts/verify_e2e.py
 
 脚本在导入 `forersi` 前会自动切入短路径临时沙盒，隔离 `HOME`、`XDG_*`、`APPDATA`、`LOCALAPPDATA`，并将 `PATH` 收窄到当前被测 Python 环境、`git` 和系统基础目录，既不干扰本机已有会话，也不依赖开发机额外安装的全局工具。随后依次验证四个阶段：
 
-1. CLI 与包元数据：检查 `forersi --version`（含别名 `fore-rsi`、`frsi`）、管道输出下的 `--help` UTF-8 编码、非法参数组合退出码（`2`）、内置工作流加载，以及全部 `AGENT_ENTRY_POINTS` 适配类导入。
+1. CLI 与包元数据：检查 `forersi --version`（含别名 `fore-rsi`、`frsi`）、管道输出下的 `--help` UTF-8 编码、非法参数组合退出码（`2`）、自声明内置工作流（`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`ForersiMaintainWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`）自动发现与加载，以及全部 `AGENT_ENTRY_POINTS` 适配类导入。
 2. 终端工作区启动：通过 `TuiRunner` 启动后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 路径绑定并挂载 `Work progress` 窗格。
 3. 工作流执行、MCP 调用、存储与界面渲染：通过 `WorkflowRunner` 运行确定性工作流，在 `ToolMcpHost` 注册工具并由随包分发的 `libexec/forersi/tool_stdio.py` 发起真实 MCP 调用；验证缺失证据文件时报错回退且不污染 `ExplorationPool`，再写入有效 `ExperimentReport` 与 `WatchdogReports`，生成 `report.md` 和 PNG 趋势图，最后无头启动 `WorkProgressApp` 核对探索图与详情渲染。
 4. 停止与彻底清理：依次运行 `forersi list`、`forersi stop` 与 `forersi delete`，确认后台终端进程、会话目录、共享仓库缓存中的失效 `git worktree` 记录及 `sessions.sqlite3` 条目全部清理干净，同时保留 `--cache-dir` 下的共享缓存。
@@ -37,8 +37,8 @@ uv run --no-sync python scripts/verify_e2e.py
 ```text
 pull_request / push (main)
   |
-  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff；改动涉及 terminal/ 或 docs/assets/ 时加跑 Linux、macOS、Windows 三平台 rustfmt/clippy）
-  --> [仅修改 Markdown 文档或 tasks/*.md 时自动跳过构建]
+  --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff、三平台 ty 类型检查、craft_audit --strict；改动涉及 terminal/ 或 docs/assets/ 时加跑 Linux、macOS、Windows 三平台 rustfmt/clippy）
+  --> [仅修改 Markdown 文档、tasks/*.md 或 site/ 时自动跳过构建]
         uv build --wheel --> twine check --strict
           --> 仓库外独立环境执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```
@@ -83,3 +83,7 @@ git push origin vX.Y.Z
 ```
 
 `release.yaml` 会自动核对标签版本与 `pyproject.toml` 一致且属于 `main` 历史，跑完全平台构建与端到端验证后自动发布到 PyPI 并创建 GitHub Release。
+
+## 项目主页与文档站发布（`pages.yaml`）
+
+[.github/workflows/pages.yaml](../.github/workflows/pages.yaml) 调用 [scripts/build_site.py](../scripts/build_site.py)（`uv run --isolated --no-project --with markdown python scripts/build_site.py --out _site`），将静态主页 [site/](../site/) 与全仓中英文 Markdown 文档及示例任务统一编译至 `_site/`，并在 `main` 分支合入相关改动或手动触发 `workflow_dispatch` 时自动发布至 GitHub Pages。

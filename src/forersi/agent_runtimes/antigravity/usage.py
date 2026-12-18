@@ -9,6 +9,7 @@ import json
 import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -68,7 +69,9 @@ def collect_agy_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is None or parsed[2] not in ("id", "history-ids"):
+        if parsed is None or parsed[2] is None:
+            continue
+        if parsed[2] not in ("id", "history-ids") and not parsed[2].endswith(".id"):
             continue
         workgroup, agent, _ = parsed
         discovered.setdefault((workgroup, agent), encode_member_stem(workgroup, agent))
@@ -133,11 +136,13 @@ def collect_single_agy_member(
         return None
 
     role = infer_role_name(agent, role_lookup)
+    scope_files = tuple(sorted(agy_dir.glob(f"{member_stem}.scope-*.id")))
     cache_key = (
         "agy",
         entry,
         stat_sig(entry),
         stat_sig(history_file),
+        tuple((sf, stat_sig(sf)) for sf in scope_files),
         stat_sig(cost_file),
         tuple((cid, stat_sig(tp)) for cid, tp in root_sources),
         tuple((sid, stat_sig(tp)) for sid, tp in sub_sources),
@@ -171,7 +176,10 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
         conv_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return 0
-    if not conv_id or (tp := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem)) is None:
+    if (
+        not conv_id
+        or (tp := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem)) is None
+    ):
         return 0
     latest = 0
     for record in iter_jsonl_dicts(tp, slim_agy_record):
@@ -199,7 +207,9 @@ def find_agy_transcript(
             if owned.is_file():
                 return owned.resolve()
         elif conv_root.is_dir():
-            for match in conv_root.glob(f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"):
+            for match in conv_root.glob(
+                f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"
+            ):
                 if match.is_file():
                     return match.resolve()
     native_root = Path.home() / ".gemini"
@@ -258,12 +268,26 @@ def build_agy_member_usage(
             for idx, record in enumerate(iter_jsonl_dicts(tp, slim_agy_record)):
                 if record.get("type") != "PLANNER_RESPONSE":
                     continue
-                steps[("member", norm_cid, record.get("step_index", idx), record.get("created_at", idx))] = record
+                steps[
+                    (
+                        "member",
+                        norm_cid,
+                        record.get("step_index", idx),
+                        record.get("created_at", idx),
+                    )
+                ] = record
         for sub_id, sub_tp in sub_sources:
             for idx, record in enumerate(iter_jsonl_dicts(sub_tp, slim_agy_record)):
                 if record.get("type") != "PLANNER_RESPONSE":
                     continue
-                steps[("subagent", sub_id, record.get("step_index", idx), record.get("created_at", idx))] = record
+                steps[
+                    (
+                        "subagent",
+                        sub_id,
+                        record.get("step_index", idx),
+                        record.get("created_at", idx),
+                    )
+                ] = record
         for record in steps.values():
             model_str = str(record["model"]) if isinstance(record.get("model"), str) else None
             acc.add_call(
@@ -293,7 +317,7 @@ def build_agy_member_usage(
 
 
 def read_agy_member_ids(entry: Path) -> tuple[str, list[str]]:
-    """Read `(active_conv_id, history_conv_ids)` for an Antigravity member."""
+    """Read `(active_conv_id, history_and_stashed_conv_ids)` for an Antigravity member."""
     try:
         conv_id = entry.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -307,6 +331,11 @@ def read_agy_member_ids(entry: Path) -> tuple[str, list[str]]:
         ]
     except OSError:
         history_cids = []
+    for scope_file in sorted(entry.parent.glob(f"{entry.stem}.scope-*.id")):
+        with suppress(OSError):
+            stashed_cid = scope_file.read_text(encoding="utf-8", errors="replace").strip()
+            if stashed_cid and stashed_cid not in history_cids:
+                history_cids.append(stashed_cid)
     return (conv_id, history_cids)
 
 
@@ -377,7 +406,9 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
         entries.append((child.name, child_sig, tp_sig))
     for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir):
         sub_tp = find_agy_transcript(sub_id, agy_dir=agy_dir)
-        entries.append((f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None))
+        entries.append(
+            (f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None)
+        )
     return tuple(entries)
 
 

@@ -1,20 +1,36 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # 工作流架构与自定义扩展
 
 [English](workflows.md) | 简体中文
 
-ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。工作流只负责定义团队角色、工作组分工、推进步骤的 MCP 工具以及结束条件。你可以直接使用内置的 `default` 或 `inference` 任务工作流（`forersi/task_workflows/`），使用平行的 `rsi-default` 工作流（`forersi/rsi_workflows/default/`）创建、监督与改进工作流，通过 `--workflow <dir>` 加载任意工作流目录，或基于 `forersi` 公开 SDK 用 Python 编写新工作流。
+ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有工作流都在同一套调度、探索图与知识库引擎上运行，在 `src/forersi/workflows/` 下按职责正交划分为四类并由各工作流类自声明 `workflow_name`：
 
 日常任务编写与会话操作见[用户指南](guide_zh.md)，命令行参数与子命令说明见 [CLI 参考](cli_zh.md)。
 
-## 架构概览
+## 四类工作流：任务工作流、RSI 工作流、仓库维护工作流与伴随子工作流
 
-每个 ForeRSI 会话由三个独立的层次协同驱动，编写工作流时只需关心 Python 编排逻辑，无需处理各 CLI 的进程控制或底层存储细节：
+| 类别 | 优化或审查对象 | 代表工作流 | 角色配置 | 最终交付物 |
+| --- | --- | --- | --- | --- |
+| 任务工作流（`workflows/task/`） | 具体业务代码库、算法或研究课题 | `--workflow task-default` / `--workflow task-inference` / `--workflow <dir>` | `Coordinator` / `Explorer` / `Experimenter`（自动挂载伴随 `Checker` 与 `Watchdog` 子工作流） | 经实验验证的代码方案、汇总报告 `report.md` 与领域 `knowledge_base/` |
+| RSI 工作流（`workflows/rsi/`） | 任务工作流本身（`workflow.py`、角色提示词、校验钩子与知识库） | `--workflow rsi-default`（及 `rsi-<domain>`） | `Coordinator` / `Supervisor` / `Checker` | 经真实任务会话验收的可复用工作流目录（可直接用 `--workflow <dir>` 加载或热切换） |
+| 仓库维护工作流（`workflows/maintain/`） | ForeRSI 仓库代码的整理合并、重构与四遍完整模块 PR 审查 | `--workflow forersi-maintain`（配套跨工具独立技能 `.agents/skills/forersi-maintain/SKILL.md`） | `Coordinator` / `Maintainer` / `Checker` | 独立 Git worktree 中通过全套本地门禁与四遍盲审的仓库改动或审查报告（仅在用户明确授权时推送或提交 PR） |
+| 伴随子工作流（`workflows/sidecar/`） | 会话内的独立验证盲审、轨迹巡检纠偏或知识编纂 | `--workflow sidecar-checker` / `--workflow sidecar-watchdog` / `--workflow sidecar-knowledge` | `Coordinator` + 主责角色（`Verifier` / `Auditor` / `Curator`）+ 独立盲审 `Checker` | 节点晋级审查结论、巡查报告与干预操作、或校验通过的 `knowledge_base/` 目录 |
+
+四类工作流模块化组合：任务工作流在求解具体课题时，将验证盲审与轨迹巡检委托给单一归属的伴随子工作流（挂载在 `<session>/subworkflows/sidecar-checker/` 与 `<session>/subworkflows/sidecar-watchdog/` 下，也可通过 `--workflow sidecar-* --reference <session>` 独立运行）；当多次运行暴露出共性流程瓶颈时，启动 RSI 工作流将该任务工作流作为 `#0` 诊断演进，产出收敛更快的新工作流目录；当需要把迭代成果整理合并回 ForeRSI 仓库或按严格工程规范审查 PR 时，使用 `forersi-maintain` 在独立 Git worktree 中完成全套本地门禁与四遍完整模块盲审。
+
+## 运行时架构概览
+
+每个 ForeRSI 会话由三个解耦的层次协同驱动，编写工作流时只需聚焦 Python 编排逻辑：
 
 | 层次 | 核心类型与模块 | 职责边界 |
 | --- | --- | --- |
-| 工作流编排层 | `BaseWorkflow`、`SharedCache`、`WorkflowRunner`、`Workgroups`、`Workgroup`、`AgentScheduler`、`BaseAgent`、`ExpectedToolCalls`、`register_agent_tool` | 管理角色注册、按槽位配置的后端/模型/推理强度并发上限、工作组生命周期、成员消息投递、步骤级 MCP 工具校验、跨会话共享缓存及工作流运行状态。 |
-| 原生 Agent 运行时 | `AgentRuntime` 各后端适配器（`pi`、`codex`、`claude`、`agy`）、`ToolMcpHost`、`collect_session_usage`、`TokenUsage`、`ModelPricing` | 安装并检查 CLI 登录凭据，在内置终端（`forersi-terminal`）分配独立窗格，挂载单成员专属的本地 MCP 端点，投递消息、检测回合结束、按阈值重置过长对话，并跨后端去重统计 Token 用量与美元成本。 |
-| 会话存储与视图 | `Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase`、`SharedDocs`、`write_task_report`、`Work progress` 界面 | 在 `<output-dir>/<session>/` 持久化运行记录、任务版本历史、SQLite 探索图、单节点记录、共享空间 `shared/`、会话知识库 `knowledge_base/`、实时 `report.md` 与趋势图，并在 `<cache-dir>/` 共享仓库、编译缓存与运行环境。 |
+| 工作流编排层 | `BaseWorkflow` / `TaskPoolWorkflow` / `BaseCoordinatorAgent` / `SharedCache` / `WorkflowRunner` / `Workgroups` / `AgentScheduler` / `BaseAgent` | 管理角色注册、后端/模型并发配额、工作组生命周期、待命恢复、分级消息投递、步骤级 MCP 工具校验与跨会话共享缓存。 |
+| 原生 Agent 运行时 | `AgentRuntime` 各后端适配器（`pi` / `codex` / `claude` / `agy`） / `ToolMcpHost` / `collect_session_usage` | 检查 CLI 登录凭据，分配前台入口窗格与后台无头回合及成员专属 MCP 端点，保持连续自动压缩对话，并跨后端统计 Token 与成本。 |
+| 会话存储与视图 | `Task` / `ExplorationPool` / `ExperimentReport` / `WatchdogReports` / `KnowledgeBase` / `SharedDocs` / `Work progress` | 在 `<output-dir>/<session>/` 持久化探索图、单节点记录、按 `global` / `workgroup` / `member` 分级可见的共享与消息空间 `shared/`、知识库 `knowledge_base/`、进展曲线与实时 `report.md`。 |
 
 ### 生命周期归属
 
@@ -25,39 +41,41 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。工作�
 3. 执行 `await workflow.run(workspace_id)`：在 `self.subflow_tasks` 任务组中运行 `run_workflow(workspace_id)`，退出前调用 `close_workflow()` 并统一关闭所有工作组成员。
 4. 将最终 `WorkflowState`（`completed`、`stopped` 或 `failed`）写回 `runtime/workflow.json`。
 
-工作流内部由 `AgentScheduler` 按角色配额（`AgentAllocation`，含默认 `5` 的子代理并发上限 `max_subagents`）分配成员名称与模型槽位；某款模型额度耗尽时，会自动将槽位递补给同角色其余可用模型（含 `quota: 0` 的后备模型）。每个 `BaseAgent` 默认挂载 `list_team_members` 与跨后端子代理工具 `delegate_subagent`，后台未聚焦回合以无头模式运行，Token 与美元成本由 `collect_session_usage` 统一归集到成员、角色与节点。
+工作流内部由 `AgentScheduler` 按角色配额（`AgentAllocation`，含默认 `5` 的子代理并发上限 `max_subagents`）分配成员名称与模型槽位；某款模型额度耗尽时，会自动将槽位递补给同角色其余可用模型（含 `quota: 0` 的后备模型）。每个 `BaseAgent` 默认挂载 `list_team_members`、分级可见消息工具 `send_team_message`（`global` 全局、`workgroup` 同组、`member` 定向，独立终审 `Checker` 自动隔离防污染）与跨后端子代理工具 `delegate_subagent`，后台未聚焦回合以无头模式运行，Token 与美元成本由 `collect_session_usage` 统一归集到成员、角色与节点。
 
-## 内置 Default 工作流
+## 任务工作流：内置 `task-default` 与 `task-inference`
 
-`DefaultWorkflow`（`workflow_name = "default"`）由五类角色组成通用的探索与实验闭环。
+### 通用任务工作流（`task-default`）
 
-### 角色职责与工作组
+`TaskDefaultWorkflow`（`--workflow task-default`，位于 `forersi/workflows/task/default/`）直接调度 `Coordinator`、`Explorer` 与 `Experimenter`，并按需挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流完成验证与巡检。
 
-| 角色 | 所属工作组 | 核心职责 | 专属 MCP 工具 |
+#### 角色职责与工作组
+
+| 角色 | 所属位置 | 核心职责 | 专属 MCP 工具 |
 | --- | --- | --- | --- |
-| `Coordinator` | `global`（入口 Agent，应用 CLI `--model` 与 `--effort`） | 解析 `--task` 文件或用户对话生成结构化 `TaskSubmission`，更新角色配额与预算，暂停、停止或恢复工作流，下发指定探索方向，并转交外部实验报告或清理确认。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
-| `Explorer` | `explorers` 探索池（`explorer-1..K`；首名成员先负责 `#0`） | 兼容时直接从 `--reference` 迁入 `#0`、前沿节点与 `shared/` 文档，冷启动时编写 `shared/target_profile.md` 并建立 `#0`；每个新节点开启干净对话，送测期间按 `node-<id>` 暂存并在实验返回后恢复原对话继续分析深挖；自行结项淘汰未达标分支（`publish=false`），将实测胜出方案提审晋级 `mature`。 | `submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action`、`record_knowledge_entry` |
-| `Checker` | `checkers` 弹性审查池 | 按配额按需拉起（多模型时优先交叉选用不同厂商模型），仅在 `--reference` 迁入、申请晋级 `mature`（`publish=true`）或申请结项时唤醒，按最多 4 项一批核查完整改动源码、实际评测命令与原始 `artifacts/`，审完即重置对话。 | `submit_publication_check`、`submit_reference_check` |
-| `Experimenter` | `experimenters` 实验池 | 首次启动时准备宿主机共享环境与缓存并编写 `shared/experiment_runbook.md`；空闲开启新一波实验时重置对话，结合完整待测队列、指标进展与热实例状态用 `claim_experiment` 自主选单认领实验，用 `return_queued_experiment` 退回重复方案或把启动失败分支弹回原作者热对话修复（`retire=false`）；执行中监控前段轨迹提前止损，确认清理后提交实验报告。 | `claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report`、`record_knowledge_entry` |
-| `Watchdog` | `watchdogs` 巡检池 | 仅在产生实质进展、出现测量或崩溃异常、设备利用率偏低或到达自定周期时以全新对话唤醒；直接运行诊断命令与外部检索核实情况（不改动在途候选代码），向队友发送纠偏提醒，清理无效排队实验，追加合流或探索方向，动态调整角色配额与资源槽位，发布巡检报告并整理 `<session>/knowledge_base/`。 | `submit_watchdog_report`、`record_knowledge_entry`、`remove_knowledge_entry`、`inspect_session_trajectories` |
+| `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
+| `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，将指标突破或基座里程碑提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`switch_primary_parent`、`submit_exploration_update`、`submit_next_action` |
+| `Experimenter` | `experimenters` 实验池 | 开局现场调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report` |
+| `Checker`（`sidecar-checker`） | `<session>/subworkflows/sidecar-checker/` | 对 `--reference` 迁入与 `#0` 基线执行一步独立盲审；对候选 `#1+` 执行两步校验（`Verifier` 在隔离工作区复现校验、1 轮快速弹回明显缺陷，干净候选批量汇入跨模型家族 `Checker` 全新上下文终审）。 | `submit_verification_probe`、`submit_publication_check`、`submit_reference_check` |
+| `Watchdog`（`sidecar-watchdog`） | `<session>/subworkflows/sidecar-watchdog/` | 在连续 `Auditor` 对话中按实质进展与停滞信号零空转唤醒，按 4 步状态机逐项执行（一手证据核查 `WatchdogEvidenceAudit` -> 四维动态诊断 `WatchdogDynamicsDiagnosis` -> 发现任一问题即深挖协同角色与早期节点 `WatchdogDeepIssueExcavation` -> 行动提交 `WatchdogAuditDecision`）；常规观察（`observe`）直接发布巡查报告、成员技术提醒与 `requested_directions`，涉及共享状态变更的干预（`intervene`）经独立 `Checker` 盲审通过后再生效。 | `submit_watchdog_evidence_audit`、`submit_watchdog_dynamics_diagnosis`、`submit_watchdog_deep_issue_excavation`、`stage_knowledge_intervention`、`submit_watchdog_audit`、`submit_intervention_check` |
 
-### 执行流程
+#### 执行流程
 
 ```mermaid
 flowchart TD
     Start["Coordinator 发布 TaskRevision (submit_task)"] --> Seed["首名 Explorer 迁入 --reference 前沿或编写 target_profile.md 并登记 #0"]
-    Seed -->|"无需上机实测"| BasePub{"Checker 终审 #0"}
+    Seed -->|"无需上机实验"| BasePub{"Checker 终审 #0"}
     Seed -->|"需跑基线评测"| BaseExp["#0 优先进入 experimenters 实验池"]
-    BaseExp --> BaseConclude["Explorer 分析 #0 实测数据"]
+    BaseExp --> BaseConclude["Explorer 分析 #0 实验数据"]
     BaseConclude -->|"修正配置重试"| Seed
     BaseConclude --> BasePub
     BasePub -->|"退回修改"| Seed
     BasePub -->|"通过"| OpenPool["放开 explorers 探索池并发 (explorer-1..K)"]
     OpenPool --> NextTask{"是否有待结项的已完成实验？"}
-    NextTask -->|"有"| Conclude["原作者 Explorer 恢复节点热对话分析结果"]
-    NextTask -->|"无"| Propose["新对话 Explorer 阅读 frontier_brief.md 并注册候选 (#ID)"]
-    Propose --> Implement["在独立工作区实现改动、本地预检并提交实验需求"]
-    Implement -->|"暂存节点对话并送测"| ExpQueue["释放 Explorer；Experimenter 选单租卡跑评测"]
+    NextTask -->|"有"| Conclude["原作者 Explorer 在连续热会话中分析结果"]
+    NextTask -->|"无"| Propose["Explorer 阅读 frontier_brief.md 并注册候选 (#ID)"]
+    Propose --> Implement["在独立工作区实现改动、快速探针验证并提交实验需求"]
+    Implement -->|"异步排队送测"| ExpQueue["释放 Explorer；Experimenter 选单认领资源执行评测"]
     ExpQueue -->|"启动预检失败直退 (retire=false)"| Implement
     ExpQueue --> ExpReport["Experimenter 写入报告并释放设备"]
     ExpReport --> ReadyQueue["加入待结项队列并刷新 report.md 与 frontier_brief.md"]
@@ -69,60 +87,90 @@ flowchart TD
     PubCheck -->|"退回补证"| Conclude
     PubCheck -->|"通过"| Publish["晋升保留 mature 工作区，或归档补丁回收退役目录"]
     Publish --> NextTask
-    Start --> Watchdog["watchdogs 巡检池按增量与异常唤醒：促合流、查失真、整编知识库"]
+    Start --> Watchdog["sidecar-watchdog 按增量与异常唤醒：促合流、查异常分数、整编知识库"]
 ```
 
-内置工作流分四个协同环节运转：
+内置任务工作流分四个协同环节运转：
 
-1. 任务发布与在线修订：`CoordinatorAgent` 发布首个 `TaskRevision`（`runtime/task/revision_1.json`）后，探索、实验、巡检与报告子流程同时启动。后续若修改了目标或约束，系统实时通知在岗成员；若仅调整并发配额、设备池或预算，则写入成员收件箱供下一轮读取，不打断在跑实验。
-2. 基线建立、并行探索与对话暂存：开局先由首名 `Explorer` 迁入兼容的 `--reference` 最强节点作为 `#0`，或编写 `shared/target_profile.md` 并测量 `#0`（`#0` 定稿前至多开启 2 名探路 `Explorer`，定稿后放开全部配额）。每个新节点以干净对话启动，读取 `explorations/frontier_brief.md`、`shared/` 与 `knowledge_base/*/index.md` 后在 `workspaces/<id>-<name>` 实现单一核心机制；提交 `experiment_spec` 后暂存该节点的对话（`stash_conversation("node-<id>")`）并立即腾出槽位，待实验完成后恢复原对话结项。未达标分支（`publish=false`）由 `Explorer` 自行结项并归档 `workspace.patch`（仍保持任一单项最好成绩的分支保留代码目录）；申请晋级 `mature`（`publish=true`）与任务结项由 `Checker` 终审。
-3. 选单认领实验、启动前直退与前段止损：`Explorer` 只描述实验需求，具体命令拼装、耗时预估、热环境复用与卡位隔离统一由 `Experimenter` 负责。`Experimenter` 对照完整待测队列、指标上限与热实例自主选单：重复或父节点已证伪的方案直接退回退役（`retire=true`）；编译或启动报错尚未跑出指标的直接退回原作者热对话修复（`retire=false`）；正常运行的实验在前段若已崩溃或明显落后于当前最好水平，立即提前终止并反馈原因。
-4. 实时报告与按异常唤醒的巡检：存储更新时自动刷新 `report.md`、`explorations/frontier_brief.md` 与趋势图。`Watchdog` 在 `#0` 和首批节点结项后做首次现场核查，之后按测量异常、连续崩溃、低设备利用率或自定间隔唤醒，直接查阅完整改动代码与对话记录、执行诊断命令、通过 `invalidate_measurements` 将截断失真或错跑二进制的测量记录立即作废为 `failed`（`value=None`）、调度合并方向并精简知识库。
+1. 任务发布与在线修订：`Coordinator` 发布首版 `TaskRevision` 后，探索、实验、巡检与报告子流程并发启动。后续目标变更会实时通知在岗成员；仅调整配额或预算时写入收件箱，不打断在跑实验。
+2. 基线建立、连续会话与异步探索：首名 `Explorer` 从 `--reference` 迁入前沿节点，或登记 `#0` 优先送测并编写 `shared/target_profile.md`，同时放开 `explorers` 并发配额。每名 `Explorer` 全程保持一条连续自动压缩对话，在独立目录验证单一核心假设，提交 `experiment_spec` 后立即腾出槽位推进新方向，结果返回后优先回到原作者连续热会话结项，申请晋级 `mature` 时交由 `Checker` 终审。
+3. 开局链路调通、自主选单与前段止损：首名 `Experimenter` 开局先在真机调通资源锁、热复用与渐进快筛流程，随后在连续对话中对照待测队列自主选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
+   退回实验被拒后，原负责人仍可重试。实验池会恢复对排队中和运行中实验的完成监听，并找回中断实验中通过校验的报告。复查超时不会打断当前轮次。连续两次停滞后，空闲同伴可在轮次间接管实验及其独占资源。资源在 `Experimenter` 确认释放前保持占用。清理待确认满十分钟会触发 `Watchdog` 复查，清理仍会继续。
+4. 实时报告与异常巡检：状态变更自动刷新 `report.md`、`frontier_brief.md` 与进展曲线。`Watchdog` 按异常信号与阶段进展唤醒，核查源码与原始对话、通过 `invalidate_measurements` 作废截断或不准确的测量、促成互补分支合流、调配配额并精简知识库。
 
-## 内置 Inference 推理工作流
+### 推理优化任务工作流（`task-inference`）
 
-`InferenceWorkflow`（`workflow_name = "inference"`，`--workflow inference`）继承自 `DefaultWorkflow`，针对特定模型、特定芯片和特定并发负载深度定制推理代码：
+`TaskInferenceWorkflow`（`--workflow task-inference`，位于 `forersi/workflows/task/inference/`）继承自 `TaskDefaultWorkflow`，围绕目标模型、目标芯片与并发负载深度定制推理代码：
 
 ```bash
 forersi --session sglang-throughput \
-  --workflow inference \
-  --harness pi \
+  --workflow task-inference \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
-它在 `DefaultWorkflow` 的五角色闭环之上叠加了推理专用提示词、共享画像规范与领域知识库：
+它在通用任务工作流之上增加了三项推理专用能力：
 
-- 模型、芯片与负载画像：未从 `--reference` 直接继承时，首名 `Explorer` 解析模型 `config.json` 与引擎核心路径生成 `shared/target_profile.md`（各层张量尺寸、显存分布、框架动态开销与算力带宽上限），首名 `Experimenter` 实测硬件型号、`nvidia-smi topo -m` 互连拓扑、NUMA 亲和性与启动耗时生成 `shared/experiment_runbook.md`；团队在运行中沉淀的性能拆解（`shared/profiles/`）与微基准脚本（`shared/benchmarks/`）均可在 `Work progress` 的「消息空间」直接查阅。
-- 内置推理知识库（`forersi/task_workflows/inference/knowledge_base/`）：内置涵盖注意力与循环状态、MoE、投机解码、量化、算子融合、CUDA Graph、集合通信、调度、KV 缓存与剖析仿真等 18 个分类的领域知识与推理方法经验，成员按需检索 `index.md` 并通过 `record_knowledge_entry` 持续补充实测结论。
-- 分级快筛与热服务复用：`Experimenter` 持久化复用 `HF_HOME`、`TRITON_CACHE_DIR`、`TORCHINDUCTOR_CACHE_DIR` 与 `FLASHINFER_WORKSPACE_BASE`；算子改动先跑几秒到几十秒的独立脚本验证数值精度与加速比（记为 `reference`），完整评测在同一热服务实例上通过 `/flush_cache` 连续测完多档并发，严格核对零报错与输出长度一致性，并持续把互补的 `mature` 分支合并为一套可交付代码。
+- 目标模型与硬件画像：开局自动整理层尺寸、显存开销与算力上限（`shared/target_profile.md`），并在机器上测量硬件拓扑、NUMA 亲和性与热启动耗时（`shared/experiment_runbook.md`）。
+- 18 类推理领域知识库：在 `forersi/workflows/task/inference/knowledge_base/` 内置涵盖注意力、MoE、投机解码、量化、算子融合、CUDA Graph、集合通信与 KV 调度等分类知识，供成员按需检索并持续补充实验结论。
+- 全栈探索、分级快筛与工作量对等门禁：持久化共享编译缓存与热权重，在质量底线内开放更优量化/混合精度权重、更优投机 Drafter 及内核与执行图协同演进；先用秒级微基准或短窗快筛（`reference`）核验单点收益，再以完整完成请求与词元工作量对等检验多并发正式评测（`valid`）并合流至统一主干。
 
-## 内置 `rsi-default` 工作流与目录加载
+## 伴随子工作流（`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）
 
-`DefaultRsiWorkflow`（`workflow_name = "rsi-default"`，位于 `forersi/rsi_workflows/default/`）在同一套运行时底座上提供第二层工作流构建、实时监督与持续改进闭环，按 `agents/{coordinator,supervisor,checker}/` 与 `subflows/` 组织为三角色分工：
+位于 `forersi/workflows/sidecar/` 下的三款伴随工作流均可内嵌挂载或配合 `--reference` 独立启动：
+
+- `SidecarCheckerWorkflow`（`--workflow sidecar-checker`，位于 `forersi/workflows/sidecar/checker/`）：由任务工作流在 `<session>/subworkflows/sidecar-checker/` 按需挂载，结合隔离工作区 `Verifier` 一轮初筛与独立盲审 `Checker` 批量终审。
+- `SidecarWatchdogWorkflow`（`--workflow sidecar-watchdog`，位于 `forersi/workflows/sidecar/watchdog/`）：由任务工作流在 `<session>/subworkflows/sidecar-watchdog/` 挂载，通过 4 步 `Auditor` 诊断与深挖状态机结合 `observe` 巡查提醒与经 `Checker` 盲审把关的 `intervene` 状态干预。
+- `SidecarKnowledgeWorkflow`（`--workflow sidecar-knowledge`，位于 `forersi/workflows/sidecar/knowledge/`）：由 `Coordinator`、`Curator`、`Checker` 三角色协同，离线整理外部社区前沿方案，或将历史会话与工作流中的实战经验去重转正到正式 `knowledge_base/` 目录：
 
 ```bash
-# 监督任务会话并持续改进 inference 工作流
+forersi --session inference-kb \
+  --workflow sidecar-knowledge \
+  --reference sglang-round1
+```
+
+  - 基线盘点与分批隔离编纂：`#0` 快照指定的已有正式工作流知识库（如 `task-inference`、`task-default` 或显式目录）或初始化干净空索引，后续 `#1..#K` 节点在隔离工作区按专题执行新增、合并升级与冗余精简。
+  - 一手源码核证与多父盲审：`Curator` 直查上游源码、论文与 `--reference` 实验记录，写清现有社区方案的假设妥协与突破空间；`Checker` 在全新上下文中对照单父或多父基线核对变更并校验目录规范，通过后同步至 `<session>/knowledge_base/` 及任务授权的目标目录。
+
+## RSI 工作流：内置 `rsi-default` 与工作流目录演进
+
+`RsiDefaultWorkflow`（`--workflow rsi-default`，位于 `forersi/workflows/rsi/default/`）把某个任务工作流目录当作待优化的 `#0` 代码库，由 `Coordinator`、`Supervisor`、`Checker` 三类角色构建、监督并演进工作流本身：
+
+```bash
+# 复盘已有任务会话轨迹，演进 task-inference 工作流
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
-  --task tasks/rsi-workflows/rsi-inference_zh.md
+  --task tasks/rsi-default/rsi-inference_zh.md
 
-# 直接加载产出的 mature 候选工作流目录运行新任务
+# 直接加载演进产出的 mature 工作流目录运行新任务
 forersi --session sglang-next \
   --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
-  --harness pi \
   --model gpt-5.4 \
-  --task tasks/task-workflows/inference-optimization/sglang-throughput_zh.md
+  --task tasks/inference/sglang-throughput_zh.md
 ```
 
-- 零空闲 Token 监听与一手对话诊断：已有起始工作流时由 `Supervisor` 调用 `register_baseline_workflow` 快照登记 `#0` 并写入 `shared/workflow_profile.md`；无起始工作流时直接在 `workspaces/` 下编写首版并通过 `save_workflow_candidate(parent_exploration_ids=[], ...)` 登记 `#0`。轮次间隔内，`InnerSessionMonitor` 在本地监听内层落盘事件而不消耗模型 Token，对测量异常（`measurement_anomaly_detected`）、钩子报错、热挂载回退和内层退出零延迟即时唤醒，对常规节点结算、未固化的单工况胜出与巡查报告按节流间隔合并唤醒，并注入各角色 `agent_conversations` 对话路径与运行统计，供 `Supervisor` 直接核查内层原始 `transcript.jsonl`、评测产物与完整源码。
-- 统一连续架构演进、`<3s` 预检与独立 `Checker` 终审：`Supervisor` 在跨轮诊断与工作流迭代中保持同一连续热会话（仅在接近上下文窗口阈值时轮转），直接查阅内层对话、评测脚本、完整模块与上游调用链，在 `workspaces/<id>-<name>/` 中完成模块化重构后调用 `save_workflow_candidate`，自动执行 `<3s` `preflight_workflow_directory`（`ruff` 未定义符号与语法检查、`ty` 属性与调用签名检查、知识库校验、Jinja2 `{% extends %}` 块名与 `StrictUndefined` 渲染、常驻提示词字数变化、热挂载及历史节点 `validate_*` 回放）并快照备份 `explorations/<id>-<name>/archive/rev-<k>/` 与 `workspace.patch`。证伪草稿由 `Supervisor` 直接淘汰（`action='retire_candidate'`）；申请晋级 `mature`（`action='promote_candidate'`）或结束会话（`action='finish'`）时则按需唤醒独立 `Checker`（优先选用不同厂商模型并在每次终审前重置会话），核验完整候选文件、对称路径、零静态 AST 扫描堆砌以及内层无截断幸存者偏差的真实突破后方可定稿。
-- 不干预内层业务的生命周期操控与平滑切换：`Supervisor` 仅在会话与工作流边界操控内层运行——直接用 `forersi run --detach` 启动内层会话，向 `<inner>/runtime/.workflow-switch` 写入目录路径完成热切换（旧工作流自动备份至 `runtime/workflow_archive/`，在途分支按原快照收尾，报错自动回退），通过 `forersi stop` + `forersi resume --detach --workflow <dir>` 重载完整工作流类，或在内层探索池已被失真标尺污染时停旧开新（仅通过 `--reference` 继承经核实的干净节点）——不在场外替内层做业务微操，确保每个 `mature` 工作流目录通过 `forersi --workflow <dir>` 独立运行时表现完全一致。`Work progress` 会在每个工作流节点上直接展示其关联的下辖任务会话。
+- 零空闲 Token 监听与全步骤直读底层原始证据：首轮由 `Supervisor` 快照目标工作流（或从零创建目录）登记为 `#0`。间隔期内，`SessionMonitor` 在本地零 Token 监听内层任务状态，仅在关键节点或异常时唤醒 `Supervisor` 直接查阅主会话及伴随子工作流原始对话、`lineage.sqlite3`、原始 `artifacts/` 产物、`shared/` 评测脚本、候选工作区与工作流源码（将 `report.md`、`frontier_brief.md`、`record.md`、`experiment_report.md` 与 `watchdog/` 报告严格视为待核验产物而非可信依据，并在工具校验层直接拦截只读汇总报告的提交）。
+- 多步架构演进、遇问题全面深挖、历史避坑、全模块死代码清理与三遍独立盲审：`Supervisor` 按多步状态机运作（一手证据核查 `PrimaryEvidenceCheck` -> 四维诊断 `ResearchDynamicsDiagnosis` -> 只要发现任何单点问题、异常、停滞或纠偏即开启全面深挖步骤 `DeepIssueExcavation` 排查更早漏掉的协同角色与历史节点问题 -> 核对历史设计边界、下游真实读取链路与过往踩坑并按原则从零设计 `WorkflowDesignPlan` -> 修改与本地校验步骤 `WorkflowChangeExecution` -> 通读完整模块清理死代码/只写属性与单一职责自审 `WorkflowArchitectureAndCraftAudit`（配合 `forersi.workflows.maintain.craft_audit` 确定性卫生门禁） -> 结项决策 `SupervisionTurnDecision`），在 `workspaces/<id>-<name>/` 中一次性修透并在本地硬校验；申请晋级 `mature` 或结束会话时唤醒独立 `Checker` 按三步顺序核验（结合 `craft_audit` 的工作流代码与规范核查 `WorkflowCodeAndCraftAudit` -> 内层一手实验记录与推进效率 `InnerEvidenceAndDynamicsAudit` -> 跨步零缺陷硬拦截终审 `WorkflowCheckDecision`）。
+- 平滑热切换与独立目录复用：`Supervisor` 仅通过会话边界操控内层任务，支持向 `<inner>/runtime/.workflow-switch` 写入路径完成在线热切换（旧版自动备份，异常毫秒级回退），确保每个晋级 `mature` 的工作流目录都能通过 `forersi --workflow <dir>` 独立稳定运行。
+
+## 仓库维护工作流：内置 `forersi-maintain`
+
+`ForersiMaintainWorkflow`（`--workflow forersi-maintain`，位于 `forersi/workflows/maintain/default/`，配套可在 Antigravity、Codex、Claude Code、Pi 独立调用的 `.agents/skills/forersi-maintain/SKILL.md`）由 `Coordinator`、`Maintainer`、`Checker` 三角色协同承担日常第三层四项核心工作：主动排查 `outputs/<session>` 运行轨迹与仓库深层问题（`audit` 与 `evolve`）、打磨内置工作流与多步防偷懒状态机、将可复用知识与诊断工具整理固化到经 `validate_knowledge_tree` 校验的正式 `knowledge_base/` 与归属模块、全栈完善运行时/TUI/终端/双语文档代码，以及执行四遍完整模块 PR 审查（`review_pr`）：
+
+```bash
+forersi --session consolidate-runtime \
+  --workflow forersi-maintain \
+  --reference rsi-inference
+```
+
+- 八步独立 worktree 维护状态机与全模块死代码清理及确定性卫生门禁：`Maintainer` 严格逐步推进，把代码实现、全模块死代码清理与单一归属自审、跨平台规范自审与测试门禁彻底分开（历史与对称影响面排查 `HistoryAndImpactAudit` -> 发现任一问题即全局深挖 `MaintenanceDeepIssueExcavation` -> 穿透下游读取方与各适配层真实目录从零设计 `BlankSlateDesignPlan` -> 独立 Git worktree 代码实现与旧路径清理 `WorktreeImplementationReport` -> 通读完整模块清理无用/只写代码与旧概念残留、核对单一归属与自顶向下阅读顺序专审 `ModuleArchitectureSelfAudit`（结合 `forersi.workflows.maintain.craft_audit` 确定性格式门禁） -> 对称路径、任务无关性、UI 与双语文档自审 `CraftAndSymmetrySelfAudit` -> 全套本地门禁执行 `WorktreeVerificationReport` -> 结项提交 `MaintenanceTurnDecision`），所有操作均在 `workspaces/<id>-<slug>/` 隔离执行，绝不触碰主工作区未提交文件。
+- 四遍完整模块独立盲审与显式 PR 授权边界：`Checker` 在全新上下文中每步直读底层 worktree 源码、下游消费链路、`git diff`/`git log` 与原始产物（绝不轻信 `Maintainer` 摘要），依次执行功能与下游消费链路及对称路径完整模块核查（`Pass1FunctionalReview`）、历史不变量与全仓死代码/旧概念清理及模块单一归属与优化任务无关性核查（`Pass2ArchitectureAndAgnosticismReview`）、结合 `craft_audit` 硬门禁的代码风格与界面文案及双语无粗体文档核查（`Pass3CraftUiAndDocsReview`）、以及现场核验 worktree 本地门禁与跨步零缺陷硬拦截终审（`MaintenanceCheckDecision`）。远端 `git push` 与 `gh pr` 变更默认严格拦截（`allow_remote_pr_actions=false`），仅在用户明确指示时执行。
+- 首轮默认激活且与工作流 1:1 等价的内置 Skill：在 Antigravity、Codex、Claude Code 或 Pi 中直接维护 `fore-rsi` 仓库时，首轮默认自动加载 `.agents/skills/forersi-maintain/SKILL.md`（无需手动启动 `forersi --workflow forersi-maintain`），执行完全一致的 8 步顺序清单、全模块死代码清理、`python -m forersi.workflows.maintain.craft_audit --strict` 确定性门禁、全量本地验证，以及拉起独立全新只读上下文 `Checker` subagent 的四遍盲审闭环。
 
 ## 编写自定义工作流
 
-自定义工作流直接复用同一套调度器、终端窗格管理与 MCP 工具底座，所需公开类型均可从顶层包 `forersi` 导入。
+自定义工作流直接复用同一套调度器、终端窗格管理与 MCP 工具运行时，所需公开类型均可从顶层包 `forersi` 导入。
 
 ### 完整示例：迭代式代码审查工作流
 
@@ -230,9 +278,9 @@ class ReviewWorkflow(BaseWorkflow):
 
 每个角色继承 `BaseAgent` 并设置类属性 `role_name`：
 
-- 构造函数签名保持 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，将绑定好的 `tools` 传给 `super().__init__(...)`。
+- 构造函数签名保持 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，将绑定好的 `tools` 传给 `super().__init__(...)`（`BaseAgent` 会自动挂载 `list_team_members`、`send_team_message` 与 `delegate_subagent`）。
 - 在 `__init__` 中设置 `self.system_prompt`，调度器创建实例后会立即传入该提示词启动终端窗格。
-- 用 `await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))` 发起受控回合。多工具任选其一即可完成时设 `require_all=False`；补交重试不希望重跑耗时操作时通过 `retry_prompt` 传入简短补交提示。
+- 单次强类型提交步骤可在子类上声明 `step_models = (VerdictDecision,)`（继承 `BaseModel` 并指定 `tool_name`），一行调用 `decision = await self.ask(prompt, VerdictDecision, validate=...)` 直接获取校验后的返回值；单轮需多次调用工具或多工具二选一时，使用 `await self.request_submission(prompt, ExpectedToolCalls(...))`（多工具任选其一设 `require_all=False`，补交重试通过 `retry_prompt` 传入简短提示）。
 
 #### 3. 继承 `BaseWorkflow` 编排流程
 
@@ -271,7 +319,8 @@ code-review = "my_package.review_workflow:ReviewWorkflow"
 forersi --session review-1 --workflow code-review
 ```
 
-## 复用内置存储与 DefaultWorkflow
+## 复用内置存储与 TaskDefaultWorkflow
 
-- 继承扩展 `DefaultWorkflow`：可保留五角色闭环，按需替换 `agent_roles`、重写 `effective_team_roles`、`extra_role_tools`、`role_conversation_reset_tokens`、`effective_watchdog_interval_seconds`、通过 `prompts_dirs`（支持 `{% extends "default/<role>/<step>.j2" %}` 按块覆盖）与 `knowledge_base_dirs` 叠加领域提示词和知识库，或重写 `validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`validate_conclusion_submission` 等校验钩子。
+- 继承扩展 `TaskDefaultWorkflow`：可保留任务探索闭环及伴随 `sidecar-checker`、`sidecar-watchdog` 子工作流，按需替换 `agent_roles`、重写 `effective_team_roles`、`extra_role_tools`、`effective_watchdog_interval_seconds`、通过 `prompts_dirs`（支持 `{% extends "task-default/<role>/<step>.j2" %}` 按块覆盖）与 `knowledge_base_dirs` 叠加领域提示词和知识库，或重写 `validate_direction_submission`、`validate_exploration_submission`、`validate_experiment_report`、`validate_conclusion_submission` 等校验钩子。
+- 通过 `BaseWorkflow.run_subworkflow` 组合调用其他工作流：任意工作流均可调用 `await self.run_subworkflow(workflow, task=..., node_id=...)`（传入 `"sidecar-knowledge"` 等内置工作流名、工作流目录路径或 `BaseWorkflow` 子类），在 `<session>/subworkflows/<name>/` 下后台静默执行子工作流。子工作流直接共享父会话的 `ToolMcpHost` 与 `SharedCache`，Token 与费用自动汇总进父会话及关联 `node_id`，并在对应节点的 `节点方案 -> 子工作流` 区域直接展示，支持一键原地下钻查看。
 - 在自定义 `BaseWorkflow` 中接入 `Work progress` 与 `report.md`：直接复用 `ExplorationPool`、`Task`、`ExperimentReport`、`WatchdogReports`、`KnowledgeBase` 与 `write_task_report`。`Work progress` 直接只读解析会话目录下的 SQLite 与 JSON 存储（并支持通过 `BaseWorkflow.team_graph_metadata()` 声明自定义工作组队列与连线），无需修改 UI 代码即可展示探索图、团队协作图、指标对比、巡查报告与知识库。

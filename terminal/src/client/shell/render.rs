@@ -4,7 +4,7 @@ use super::*;
 mod overlays;
 #[path = "../shell/sidebar.rs"]
 pub(in crate::client::shell) mod sidebar;
-#[path = "../shell/sidebar_fore_rsi.rs"]
+#[path = "../shell/sidebar_fore_rsi/mod.rs"]
 pub(in crate::client::shell) mod sidebar_fore_rsi;
 #[path = "../shell/tabs.rs"]
 mod tabs;
@@ -463,6 +463,8 @@ pub(super) fn render_shell(
         hits.workspaces.clear();
         hits.agents.clear();
         hits.endpoint_agents.clear();
+        hits.fore_rsi_view_switches.clear();
+        hits.fore_rsi_inner_toggles.clear();
         hits.tab_scroll_left = Rect::default();
         hits.tab_scroll_right = Rect::default();
         hits.new_tab = Rect::default();

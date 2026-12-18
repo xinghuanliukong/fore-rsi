@@ -4,11 +4,11 @@
 include README.md README_zh.md CONTRIBUTING.md CONTRIBUTING_zh.md AGENTS.md CLAUDE.md
 include scripts/verify_e2e.py
 recursive-include docs *.md
-recursive-include docs/assets *.png
+recursive-include docs/assets *.png *.svg
 recursive-include tasks *.md
-recursive-include src/forersi/task_workflows *.md *.j2
-recursive-include src/forersi/rsi_workflows *.md *.j2
+graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
+recursive-include src/forersi/ui/tui/assets *.png
 recursive-include src/forersi/workflow_runtimes/templates *.md
 include terminal/Cargo.toml terminal/Cargo.lock terminal/build.rs
 include terminal/rust-toolchain.toml terminal/.cargo/config.toml
@@ -16,7 +16,8 @@ include terminal/scripts/ensure_zig.py
 include terminal/assets/sounds/*.mp3
 include terminal/docs/next/api/herdr-api.schema.json
 include terminal/skills/herdr/SKILL.md
-include terminal/distribution/install.ps1
+recursive-include .agents/skills *.md
+include terminal/distribution/install.ps1 terminal/distribution/latest.json
 
 graft terminal/src
 graft terminal/crates
@@ -24,7 +25,8 @@ graft terminal/tests
 graft terminal/vendor
 
 # Rebuild native artifacts from source instead of distributing local caches.
+prune tasks/local
 prune src/forersi/agent_runtimes/pi/node_modules
 prune terminal/vendor/libghostty-vt/.zig-cache
 prune terminal/vendor/libghostty-vt/zig-pkg
-global-exclude *.py[cod] .DS_Store forersi-terminal forersi-terminal.exe
+global-exclude *.py[cod] *.local.md __pycache__/* .DS_Store forersi-terminal forersi-terminal.exe

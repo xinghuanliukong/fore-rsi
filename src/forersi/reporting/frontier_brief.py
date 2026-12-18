@@ -30,7 +30,9 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
 )
+from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
 from forersi.workflow_runtimes.task import read_task_budgets
+from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
 from . import (
     BASELINE_ID,
@@ -79,6 +81,7 @@ def write_frontier_brief(
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
+    selecting_focuses: Sequence[str] = (),
 ) -> Path:
     """Write a compact `<session>/explorations/frontier_brief.md` index without Matplotlib.
 
@@ -162,44 +165,42 @@ def write_frontier_brief(
             best_val = entry.get("best_value")
             best_src = entry.get("best_source")
             best_vs_base = entry.get("best_vs_baseline")
-            settled_since = int(entry.get("settled_since_best") or 0)
+            raw_settled = entry.get("settled_since_best")
+            settled_since = (
+                int(raw_settled)
+                if isinstance(raw_settled, int | float | str) and raw_settled != ""
+                else 0
+            )
             ref_val = entry.get("best_reference_value")
             ref_src = entry.get("best_reference_source")
             ref_vs_base = entry.get("best_reference_vs_baseline")
             if is_zh:
                 dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
-                base_note = (
-                    f"{bval} {unit}（{bsrc}）".strip()
-                    if bval is not None
-                    else "待 #0 实测"
-                )
+                base_note = f"{bval} {unit}（{bsrc}）".strip() if bval is not None else "待 #0 实验"
                 ref_clause = ""
                 if ref_val is not None and ref_src is not None:
                     ref_delta = f"，较基线 {ref_vs_base}" if ref_vs_base else ""
-                    ref_clause = f"；另有快筛待全量转正 {ref_val} {unit}".strip() + f"（{ref_src}{ref_delta}）"
+                    ref_clause = (
+                        f"；另有快筛待全量转正 {ref_val} {unit}".strip()
+                        + f"（{ref_src}{ref_delta}）"
+                    )
                 if best_val is not None and best_src is not None:
                     delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
                     streak_clause = (
-                        f"，此后 {settled_since} 个结项节点未刷新"
-                        if settled_since >= 3
-                        else ""
+                        f"，此后 {settled_since} 个结项节点未刷新" if settled_since >= 3 else ""
                     )
                     best_note = (
                         f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
                         + ref_clause
                     )
                 else:
-                    best_note = "暂无有效实测" + ref_clause
+                    best_note = "暂无有效实验结果" + ref_clause
                 lines.append(
                     f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
                     f"初始基线 {base_note} | 当前最强 {best_note}"
                 )
             else:
-                base_note = (
-                    f"{bval} {unit} ({bsrc})".strip()
-                    if bval is not None
-                    else "pending #0"
-                )
+                base_note = f"{bval} {unit} ({bsrc})".strip() if bval is not None else "pending #0"
                 ref_clause = ""
                 if ref_val is not None and ref_src is not None:
                     ref_delta = f", {ref_vs_base} vs baseline" if ref_vs_base else ""
@@ -257,18 +258,21 @@ def write_frontier_brief(
         baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
         non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
 
-        def mature_sort_key(it: ExplorationItem) -> tuple[int, int, float, float, int, float, int]:
+        def mature_sort_key(
+            it: ExplorationItem,
+        ) -> tuple[int, int, int, float, float, int, float, int]:
             eid = it.exploration_id or ""
             node_metrics = metrics.by_node.get(eid)
             gains = [g for g, _ in node_metrics.gains] if node_metrics is not None else []
             is_frontier = int(eid in metrics.pareto_ids or bool(it.adopted_conditions))
-            no_regression = int(bool(gains) and min(gains) >= -0.5)
-            mean_g = sum(gains) / len(gains) if gains else float("-inf")
-            min_g = min(gains) if gains else float("-inf")
+            is_foundation = int(is_foundation_milestone(it))
+            no_regression = int((bool(gains) and min(gains) >= -0.5) or not gains)
+            mean_g = sum(gains) / len(gains) if gains else (0.0 if is_foundation else float("-inf"))
+            min_g = min(gains) if gains else (0.0 if is_foundation else float("-inf"))
             cov = len(node_metrics.oriented) if node_metrics is not None else 0
-            max_g = max(gains) if gains else float("-inf")
+            max_g = max(gains) if gains else (0.0 if is_foundation else float("-inf"))
             num_id = int(eid) if eid.isdecimal() else -1
-            return (is_frontier, no_regression, mean_g, min_g, cov, max_g, num_id)
+            return (is_frontier, is_foundation, no_regression, mean_g, min_g, cov, max_g, num_id)
 
         selected_mature = [
             *baseline_nodes,
@@ -294,6 +298,8 @@ def write_frontier_brief(
                     if is_zh
                     else f"adopted: {', '.join(item.adopted_conditions)}"
                 )
+            elif is_foundation_milestone(item):
+                badges.append("里程碑" if is_zh else "milestone")
             badge_str = f" [{' | '.join(badges)}]" if badges else ""
             metrics_text = format_mature_brief_metrics(
                 eid,
@@ -309,14 +315,19 @@ def write_frontier_brief(
                 / EXPLORATION_RECORD_FILENAME
             )
             ws_label = ""
-            if item.code_workspace_path:
+            if is_populated_checkout_directory(item.code_workspace_path):
+                assert item.code_workspace_path is not None
                 ws_path = Path(item.code_workspace_path)
                 rel_ws = (
                     ws_path.relative_to(directory).as_posix()
                     if ws_path.is_relative_to(directory)
-                    else str(ws_path)
+                    else ws_path.as_posix()
                 )
                 ws_label = f" | code: `{rel_ws}`"
+            else:
+                patch_path = pool.item_directory(eid, item.name) / "workspace.patch"
+                if patch_path.is_file():
+                    ws_label = f" | patch: `{patch_path.relative_to(directory).as_posix()}`"
             parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
             lines.append(
                 f"- `#{eid}` {item.name} ({parent_lbl}){badge_str} — "
@@ -326,7 +337,8 @@ def write_frontier_brief(
         lines.append("")
 
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
-    if active_items:
+    clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
+    if active_items or clean_focuses:
         lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
         lines.append("")
         for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
@@ -336,7 +348,10 @@ def write_frontier_brief(
             )
             owner = item.explorer_name or item.workgroup_name or "unassigned"
             lookahead_note = ""
-            if item.prior_stage_evaluations and item.code_workspace_path:
+            if item.prior_stage_evaluations and is_populated_checkout_directory(
+                item.code_workspace_path
+            ):
+                assert item.code_workspace_path is not None
                 latest_stage = item.prior_stage_evaluations[-1]
                 measured_stage_vals = [
                     f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
@@ -348,20 +363,21 @@ def write_frontier_brief(
                 rel_ws = (
                     ws_p.relative_to(directory).as_posix()
                     if ws_p.is_relative_to(directory)
-                    else str(ws_p)
+                    else ws_p.as_posix()
                 )
                 lookahead_lbl = (
                     f"阶段{latest_stage.stage}已筛查可前瞻分支"
                     if is_zh
                     else f"lookahead stage {latest_stage.stage}"
                 )
-                lookahead_note = (
-                    f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
-                )
+                lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
             lines.append(
                 f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note} — "
                 f"{compact_report_cell(item.description, max_chars=140)}"
             )
+        focus_tag = "选方向调研中" if is_zh else "selecting direction"
+        for focus_entry in clean_focuses:
+            lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=180)}")
         lines.append("")
 
     settled_items = [
@@ -396,12 +412,13 @@ def write_frontier_brief(
                     / EXPLORATION_RECORD_FILENAME
                 )
                 code_hint = ""
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                if is_populated_checkout_directory(item.code_workspace_path):
+                    assert item.code_workspace_path is not None
                     ws_p = Path(item.code_workspace_path)
                     rel_ws = (
                         ws_p.relative_to(directory).as_posix()
                         if ws_p.is_relative_to(directory)
-                        else str(ws_p)
+                        else ws_p.as_posix()
                     )
                     code_hint = f" | code: `{rel_ws}`"
                 else:
@@ -438,10 +455,18 @@ def write_frontier_brief(
         leader_ids=valid_leader_ids,
         reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
+        pool=pool,
         is_zh=is_zh,
     )
     if synthesis_lines:
         lines.extend(synthesis_lines)
+
+    shared_infra_lines = render_shared_infrastructure_lines(
+        directory,
+        is_zh=is_zh,
+    )
+    if shared_infra_lines:
+        lines.extend(shared_infra_lines)
 
     resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
     kb_lines = render_knowledge_digest_lines(
@@ -456,6 +481,17 @@ def write_frontier_brief(
     return brief_path
 
 
+def is_foundation_milestone(item: ExplorationItem) -> bool:
+    """Return True when a non-baseline `mature` node banks a non-metric milestone (`基建` / `理念` / screen foundation without `valid` measurements)."""
+    return (
+        item.status == "mature"
+        and item.exploration_id is not None
+        and item.exploration_id != BASELINE_ID
+        and not item.adopted_conditions
+        and not any(m.status == "valid" for m in item.measurements)
+    )
+
+
 def format_budget_brief_line(
     session_directory: Path,
     *,
@@ -465,13 +501,8 @@ def format_budget_brief_line(
 ) -> str | None:
     """Format remaining time, token, and USD budgets concisely when configured on the task."""
     budgets = read_task_budgets(session_directory)
-    if (
-        budgets is None
-        or (
-            budgets.time_budget is None
-            and budgets.token_budget is None
-            and budgets.cost_budget is None
-        )
+    if budgets is None or (
+        budgets.time_budget is None and budgets.token_budget is None and budgets.cost_budget is None
     ):
         return None
     elapsed = (
@@ -538,7 +569,9 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         for obs in obs_list:
             if obs.measurement.status != "valid" or obs.measurement.value is None:
                 continue
-            oriented_val = obs.measurement.value if direction == "higher" else -obs.measurement.value
+            oriented_val = (
+                obs.measurement.value if direction == "higher" else -obs.measurement.value
+            )
             if best_obs is None or best_oriented is None or oriented_val > best_oriented:
                 best_obs = obs
                 best_oriented = oriented_val
@@ -671,8 +704,7 @@ def render_frontier_lineage_graph(
             or (
                 item.status == "retired"
                 and (
-                    item.exploration_id in leader_ids
-                    or item.exploration_id in reference_leader_ids
+                    item.exploration_id in leader_ids or item.exploration_id in reference_leader_ids
                 )
             )
         )
@@ -773,6 +805,8 @@ def render_frontier_lineage_graph(
                     if is_zh
                     else f"adopted: {', '.join(node.adopted_conditions)}"
                 )
+            elif is_foundation_milestone(node):
+                tags.append("里程碑" if is_zh else "milestone")
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
             if owner_tag := (node.explorer_name or node.workgroup_name):
@@ -880,7 +914,7 @@ def format_mature_brief_metrics(
     return (
         item.experiment_summary
         or item.analysis_summary
-        or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
+        or ("非指标型里程碑" if is_zh else "unmeasured milestone")
     )
 
 
@@ -891,6 +925,7 @@ def render_synthesis_reference_lines(
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
+    pool: ExplorationPool | None = None,
     is_zh: bool,
 ) -> list[str]:
     """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
@@ -938,22 +973,37 @@ def render_synthesis_reference_lines(
     if len(unmerged_leaves) < 2 and not unpromoted_ref_leaders and not synthesis_attempts:
         return []
 
+    def leaf_source_tag(leaf: ExplorationItem) -> str:
+        parts: list[str] = []
+        if is_foundation_milestone(leaf):
+            parts.append("里程碑" if is_zh else "milestone")
+        if is_populated_checkout_directory(leaf.code_workspace_path):
+            parts.append("代码可用" if is_zh else "live checkout")
+        elif pool is not None and leaf.exploration_id is not None:
+            patch_path = pool.item_directory(leaf.exploration_id, leaf.name) / "workspace.patch"
+            if patch_path.is_file():
+                parts.append("仅补丁" if is_zh else "patch only")
+            elif not is_foundation_milestone(leaf):
+                parts.append("无独立代码" if is_zh else "no checkout")
+        return f", {', '.join(parts)}" if parts else ""
+
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
     if len(unmerged_leaves) >= 2:
-        leaf_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unmerged_leaves)
+        leaf_tags = ", ".join(
+            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)})" for it in unmerged_leaves
+        )
         if is_zh:
             out.append(
-                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流；若路线互斥或不便合并无需强求。"
+                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流（将选定的开发起点排在 `parent_exploration_ids` 第一位）；若路线互斥或不便合并无需强求。"
             )
         else:
             out.append(
                 f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
-                "complementary and clean to integrate; skip when mutually exclusive or awkward to merge."
+                "complementary and clean to integrate (place the chosen starting checkout base first "
+                "in `parent_exploration_ids`); skip when mutually exclusive or awkward to merge."
             )
     if unpromoted_ref_leaders:
-        ref_tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders
-        )
+        ref_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders)
         if is_zh:
             out.append(
                 f"- 快筛/单工况领先但尚未完成全量 `valid` 转正的分支：{ref_tags} —— 代码目录已保留，可直接派生修复兄弟工况并跑完整 `valid` 评测晋级 `mature`。"
@@ -965,13 +1015,22 @@ def render_synthesis_reference_lines(
             )
     if synthesis_attempts:
         out.append(
-            "- 已记录的多父合流尝试（含无净提升结案的组合，避免重复重测同一父集）："
+            "- 已记录的多父合流尝试（首位为主父起点；含无净提升结案的组合，避免重复重测同一父集）："
             if is_zh
-            else "- Recorded multi-parent synthesis attempts (including retired no-gain sets; avoid re-testing identical parent sets):"
+            else "- Recorded multi-parent synthesis attempts (first parent = primary base; including retired no-gain sets; avoid re-testing identical parent sets):"
         )
         for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
             eid = item.exploration_id or ""
-            parents = " ".join(f"#{p}" for p in item.parent_exploration_ids)
+            dedup_parents = list(dict.fromkeys(item.parent_exploration_ids))
+            primary = dedup_parents[0]
+            parents = " ".join(f"#{p}" for p in dedup_parents)
+            fallback_tag = ""
+            if item.provisioned_from_parent_id and item.provisioned_from_parent_id != primary:
+                fallback_tag = (
+                    f", 实际起点 #{item.provisioned_from_parent_id}"
+                    if is_zh
+                    else f", actual base #{item.provisioned_from_parent_id}"
+                )
             note = (
                 item.experiment_summary
                 or item.analysis_summary
@@ -979,8 +1038,69 @@ def render_synthesis_reference_lines(
                 or item.description
             )
             out.append(
-                f"  - `#{eid}` ({parents}, `{item.status}`) — {compact_report_cell(note, max_chars=140)}"
+                f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}) — {compact_report_cell(note, max_chars=140)}"
             )
+    out.append("")
+    return out
+
+
+def render_shared_infrastructure_lines(
+    session_directory: Path,
+    *,
+    is_zh: bool,
+) -> list[str]:
+    """Render a balanced index of reusable global tools, harnesses, and docs in `<session>/shared/`."""
+    docs = SharedDocs(session_directory)
+    reusable_global = [
+        entry
+        for entry in docs.list_entries(
+            viewer_workgroup="explorers",
+            viewer_member=None,
+            include_messages=False,
+        )
+        if entry.scope == "global"
+        and entry.key not in ("shared/target_profile.md", "shared/experiment_runbook.md")
+        and not PER_ITEM_WRAPPER_RE.search(entry.path.stem)
+    ]
+    if not reusable_global:
+        return []
+    buckets: dict[str, list] = {}
+    shown: list = []
+    for entry in reusable_global:
+        if entry.group == "" and len(shown) < MAX_FRONTIER_KNOWLEDGE_ENTRIES:
+            shown.append(entry)
+        else:
+            buckets.setdefault(entry.group, []).append(entry)
+    bucket_keys = list(buckets)
+    cursor = 0
+    while len(shown) < MAX_FRONTIER_KNOWLEDGE_ENTRIES and bucket_keys:
+        next_keys: list[str] = []
+        for gk in bucket_keys:
+            items = buckets[gk]
+            if cursor < len(items):
+                shown.append(items[cursor])
+                if len(shown) >= MAX_FRONTIER_KNOWLEDGE_ENTRIES:
+                    break
+                if cursor + 1 < len(items):
+                    next_keys.append(gk)
+        bucket_keys = next_keys
+        cursor += 1
+    rank = {entry.key: idx for idx, entry in enumerate(reusable_global)}
+    shown.sort(key=lambda e: rank[e.key])
+    out: list[str] = [
+        "## 共享基建与工具索引" if is_zh else "## Shared Infrastructure & Tooling",
+        "",
+    ]
+    for entry in shown:
+        desc = compact_report_cell(entry.summary or entry.title, max_chars=140)
+        out.append(f"- `{entry.key}` — {desc}" if desc else f"- `{entry.key}`")
+    if len(reusable_global) > len(shown):
+        omitted = len(reusable_global) - len(shown)
+        out.append(
+            f"- （其余 {omitted} 项共享工具详见 `shared/`）"
+            if is_zh
+            else f"- ({omitted} more shared files in `shared/`)"
+        )
     out.append("")
     return out
 
@@ -1015,7 +1135,7 @@ def render_knowledge_digest_lines(
             rel_entry = (
                 entry.path.relative_to(session_directory).as_posix()
                 if entry.path.is_relative_to(session_directory)
-                else str(entry.path)
+                else entry.path.as_posix()
             )
             out.append(
                 f"- [{tag}] `{rel_entry}` — {entry.title}: "
@@ -1023,7 +1143,12 @@ def render_knowledge_digest_lines(
             )
         if len(entries) > len(shown):
             omitted = len(entries) - len(shown)
-            idx_rel = knowledge_base.session_index_path(kind).relative_to(session_directory).as_posix()
+            idx_path = knowledge_base.session_index_path(kind)
+            idx_rel = (
+                idx_path.relative_to(session_directory).as_posix()
+                if idx_path.is_relative_to(session_directory)
+                else idx_path.as_posix()
+            )
             out.append(
                 f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
                 if is_zh
@@ -1038,11 +1163,11 @@ def render_knowledge_digest_lines(
             continue
         cat_counts = Counter(entry.category for entry in entries)
         cat_summary = ", ".join(f"{cat}: {cnt}" for cat, cnt in sorted(cat_counts.items()))
-        idx_paths = ", ".join(f"`{p}`" for p in knowledge_base.active_builtin_index_paths(kind))
+        idx_paths = ", ".join(
+            f"`{p.as_posix()}`" for p in knowledge_base.active_builtin_index_paths(kind)
+        )
         if is_zh:
-            out.append(
-                f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}）— 索引：{idx_paths}"
-            )
+            out.append(f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}）— 索引：{idx_paths}")
         else:
             out.append(
                 f"- [{label_en}] {len(entries)} entries ({cat_summary}) — index: {idx_paths}"

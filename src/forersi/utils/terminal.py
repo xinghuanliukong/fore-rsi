@@ -9,13 +9,15 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from functools import cache
 from importlib.metadata import distribution
 from itertools import count
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
+from weakref import WeakKeyDictionary
 
 from forersi.config import Config, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -36,6 +38,8 @@ __all__ = [
 ]
 
 MAX_IDLE_RPC_CONNECTIONS = 8
+RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+ARGV_DORMANT_TEXT_CHAR_CAP = 16_384
 REQUEST_SEQUENCE = count(1)
 
 
@@ -52,6 +56,7 @@ class TerminalRpcConnection:
     """One persistent newline-delimited JSON-RPC connection to a session's `herdr.sock`."""
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Bind `reader` and `writer` streams for newline-delimited JSON-RPC framing."""
         self.reader = reader
         self.writer = writer
 
@@ -93,7 +98,14 @@ class TerminalRpcConnection:
             pass
 
 
-RPC_POOLS: dict[tuple[int, str], deque[TerminalRpcConnection]] = {}
+RPC_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, deque[TerminalRpcConnection]]] = (
+    WeakKeyDictionary()
+)
+
+
+def socket_path_fits_unix_limit(socket_path: Path) -> bool:
+    """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
+    return len(os.fsencode(socket_path)) < 100
 
 
 async def call_terminal_rpc(
@@ -115,18 +127,19 @@ async def call_terminal_rpc(
     if os.name == "nt":
         return None
     socket_path = terminal_socket_path(session)
-    if len(str(socket_path)) >= 100 or not socket_path.exists():
+    if not socket_path_fits_unix_limit(socket_path) or not socket_path.exists():
         return None
 
-    pool_key = (id(asyncio.get_running_loop()), session)
-    pool = RPC_POOLS.setdefault(pool_key, deque())
+    loop = asyncio.get_running_loop()
+    loop_pools = RPC_POOLS.setdefault(loop, {})
+    pool = loop_pools.setdefault(session, deque())
     for _ in range(2):
         conn = pool.popleft() if pool else None
         reused = conn is not None
         if conn is None:
             try:
                 conn = await open_keepalive_rpc_connection(socket_path)
-            except (OSError, ValueError, subprocess.CalledProcessError):
+            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
                 return None
         try:
             result = await conn.request(method, params)
@@ -136,11 +149,14 @@ async def call_terminal_rpc(
             else:
                 await conn.close()
             raise
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             await conn.close()
             if reused:
                 continue
             return None
+        except BaseException:
+            await conn.close()
+            raise
         if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
             pool.append(conn)
         else:
@@ -154,7 +170,7 @@ def can_subscribe_terminal_events(session: str) -> bool:
     if os.name == "nt":
         return False
     socket_path = terminal_socket_path(session)
-    return len(str(socket_path)) < 100 and socket_path.exists()
+    return socket_path_fits_unix_limit(socket_path) and socket_path.exists()
 
 
 async def subscribe_terminal_events(
@@ -162,10 +178,12 @@ async def subscribe_terminal_events(
     subscriptions: Sequence[Mapping[str, object]],
 ) -> AsyncIterator[dict[str, object]]:
     """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
-    if not can_subscribe_terminal_events(session):
+    if sys.platform == "win32" or not can_subscribe_terminal_events(session):
         return
     socket_path = terminal_socket_path(session)
-    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection(
+        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+    )
     conn = TerminalRpcConnection(reader, writer)
     try:
         await conn.request(
@@ -185,8 +203,9 @@ async def subscribe_terminal_events(
 
 async def close_terminal_rpc_session(session: str) -> None:
     """Close and evict any pooled persistent RPC sockets cached for `session`."""
-    loop_id = id(asyncio.get_running_loop())
-    pool = RPC_POOLS.pop((loop_id, session), None)
+    loop = asyncio.get_running_loop()
+    loop_pools = RPC_POOLS.get(loop)
+    pool = loop_pools.pop(session, None) if loop_pools is not None else None
     if pool:
         await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
@@ -236,9 +255,14 @@ async def run_terminal(
         ["session", "delete", "--"],
     ):
         await close_terminal_rpc_session(arguments[3])
-    elif session is None and len(arguments) >= 3 and arguments[:2] in (
-        ["session", "stop"],
-        ["session", "delete"],
+    elif (
+        session is None
+        and len(arguments) >= 3
+        and arguments[:2]
+        in (
+            ["session", "stop"],
+            ["session", "delete"],
+        )
     ):
         await close_terminal_rpc_session(arguments[-1])
 
@@ -310,7 +334,7 @@ async def ensure_terminal_pane(
 
     rpc_result = await call_terminal_rpc(terminal_session_name, "pane.ensure", rpc_params)
     if rpc_result is not None:
-        pane: PaneLocation = rpc_result["pane"]  # type: ignore[assignment]
+        pane = cast(PaneLocation, rpc_result["pane"])
     else:
         arguments = [
             "pane",
@@ -327,8 +351,8 @@ async def ensure_terminal_pane(
         if dormant:
             arguments.append("--dormant")
         if dormant_text is not None:
-            # Clamp CLI argv fallback well below Windows CreateProcess 32 KiB command-line cap.
-            clipped = dormant_text[-16_384:] if len(dormant_text) > 16_384 else dormant_text
+            # Clamp CLI argv fallback below Windows CreateProcess 32 KiB cap on whole-line boundaries.
+            clipped = clip_dormant_text_for_argv(dormant_text, ARGV_DORMANT_TEXT_CHAR_CAP)
             arguments.extend(["--dormant-text", clipped])
         if environment:
             for name, value in sorted(environment.items()):
@@ -367,6 +391,36 @@ async def report_terminal_metadata(
     await run_terminal(arguments, session, capture_output=True)
 
 
+def clip_dormant_text_for_argv(
+    dormant_text: str,
+    max_chars: int = ARGV_DORMANT_TEXT_CHAR_CAP,
+) -> str:
+    """Clip `dormant_text` to `max_chars` preserving line-0 header and whole OSC-777 lines."""
+    if len(dormant_text) <= max_chars:
+        return dormant_text
+    lines = dormant_text.splitlines()
+    if not lines:
+        return ""
+    header_count = 2 if len(lines) >= 2 and not lines[1] else 1
+    header_lines = lines[:header_count]
+    header_block = "\n".join(header_lines)
+    remaining_budget = max_chars - len(header_block) - 2
+    if remaining_budget <= 0:
+        return header_lines[0][:max_chars]
+    selected_tail: list[str] = []
+    used_chars = 0
+    for line in reversed(lines[header_count:]):
+        addition = len(line) + 1
+        if used_chars + addition > remaining_budget:
+            if not selected_tail and not line.startswith("\x1b]777;fold;"):
+                selected_tail.append(line[-remaining_budget:])
+            break
+        selected_tail.append(line)
+        used_chars += addition
+    selected_tail.reverse()
+    return "\n".join([*header_lines, *selected_tail]) + "\n"
+
+
 def terminal_socket_path(session: str) -> Path:
     """Return the local JSON control socket path (`herdr.sock`) for `session`."""
     return user_state_dir() / "sessions" / session / "herdr.sock"
@@ -374,7 +428,11 @@ def terminal_socket_path(session: str) -> Path:
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:
     """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
-    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    if sys.platform == "win32":
+        raise OSError("Unix domain socket RPC is not available on Windows.")
+    reader, writer = await asyncio.open_unix_connection(
+        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+    )
     conn = TerminalRpcConnection(reader, writer)
     try:
         pong = await conn.request("ping", {"keepalive": True})
@@ -408,7 +466,7 @@ def terminal_executable() -> Path:
     package = distribution("forersi")
     for record in package.files or ():
         if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
-            installed = Path(package.locate_file(record))
+            installed = Path(str(package.locate_file(record)))
             return installed.parent.resolve() / installed.name
     raise FileNotFoundError(
         "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."

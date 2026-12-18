@@ -13,13 +13,39 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.config import user_state_dir
+from forersi.agent_runtimes.account_profiles import (
+    AUTH_PROBE_CACHE_FILENAME,
+    inspect_local_harness_account,
+    read_json_dict,
+)
+from forersi.config import CanonicalHarness, user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
+__all__ = [
+    "AUTH_PROBE_CACHE_FILENAME",
+    "AUTH_PROBE_CACHE_TTL_SECONDS",
+    "CANCELLED_SIGN_IN",
+    "STANDBY_HARNESS_MODELS",
+    "cached_account_auth_probe",
+    "has_fast_local_harness_credentials",
+    "prompt_login_choice",
+    "prompt_secret",
+    "read_auth_probe_cache",
+    "run_auth_probe",
+    "run_interactive_login",
+    "stat_mtime_ns",
+    "write_auth_probe_cache",
+]
+
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
-AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
 AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
+STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
+    ("codex", "gpt-5.4", "gpt-5.4"),
+    ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
+    ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+    ("pi", "gpt-5.4", "gpt-5.4"),
+)
 
 
 async def cached_account_auth_probe(
@@ -202,16 +228,16 @@ def stat_mtime_ns(path: Path) -> int:
 
 def read_auth_probe_cache(cache_file: Path) -> dict[str, object]:
     """Read `auth_probe_cache.json`, returning an empty dict when absent or malformed."""
-    if not cache_file.is_file():
-        return {}
-    try:
-        parsed = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return read_json_dict(cache_file)
 
 
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
     with suppress(OSError):
         write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
+
+
+def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
+    """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
+    snapshot = inspect_local_harness_account(harness_key)
+    return (snapshot.cli_installed, snapshot.signed_in)

@@ -15,7 +15,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from os import SEEK_END
@@ -47,7 +47,7 @@ from forersi.reporting import (
     group_measurements,
     improvement_percent,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     StageEvaluationRecord,
 )
+from forersi.workflow_runtimes.session_portability import rebase_workspace_path_string
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
@@ -86,7 +87,11 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "description",
         "status",
         "parent_exploration_ids",
+        "required_parent_exploration_id",
+        "provisioned_from_parent_id",
         "code_workspace_path",
+        "submitted_workspace_fingerprint",
+        "verified_workspace_fingerprint",
         "experiment_spec",
         "experiment_result",
         "branch_stop_reason",
@@ -100,7 +105,9 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "experiment_commands",
         "estimated_seconds",
         "prior_stage_durations",
+        "prior_stage_unit_durations",
         "experiment_duration_seconds",
+        "experiment_unit_seconds",
         "required_units",
         "target_metrics",
         "experiment_summary",
@@ -117,12 +124,18 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "workflow_source",
     }
 )
-ADDITIVE_MODEL_COLUMNS: tuple[str, ...] = (
-    "explorer_model",
-    "checker_model",
-    "experimenter_model",
-    "workflow_source",
-)
+ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "required_parent_exploration_id": "TEXT",
+    "provisioned_from_parent_id": "TEXT",
+    "explorer_model": "TEXT",
+    "checker_model": "TEXT",
+    "experimenter_model": "TEXT",
+    "workflow_source": "TEXT",
+    "prior_stage_unit_durations": "TEXT NOT NULL DEFAULT '[]'",
+    "experiment_unit_seconds": "INTEGER",
+    "submitted_workspace_fingerprint": "TEXT",
+    "verified_workspace_fingerprint": "TEXT",
+}
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
     branch_stop_reason=:branch_stop_reason, cleanup_pending=:cleanup_pending,
@@ -133,10 +146,17 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     evaluation_step=:evaluation_step,
     prior_stage_evaluations=:prior_stage_evaluations,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
-    code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
+    required_parent_exploration_id=:required_parent_exploration_id,
+    provisioned_from_parent_id=:provisioned_from_parent_id,
+    code_workspace_path=:code_workspace_path,
+    submitted_workspace_fingerprint=:submitted_workspace_fingerprint,
+    verified_workspace_fingerprint=:verified_workspace_fingerprint,
+    experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
+    prior_stage_unit_durations=:prior_stage_unit_durations,
     experiment_duration_seconds=:experiment_duration_seconds,
+    experiment_unit_seconds=:experiment_unit_seconds,
     required_units=:required_units, target_metrics=:target_metrics,
     experiment_result=:experiment_result, experiment_summary=:experiment_summary,
     measurements=:measurements, analysis_summary=:analysis_summary,
@@ -169,7 +189,7 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 )
 
 
-MAX_EXPLORATION_NAME_CELLS = 28
+MAX_EXPLORATION_NAME_CELLS = 64
 
 
 class ExplorationSubmission(BaseModel):
@@ -179,23 +199,24 @@ class ExplorationSubmission(BaseModel):
     name: SingleLineText = Field(
         max_length=160,
         description=(
-            "Concise technical node title within 28 display cells (<= 14 Chinese characters or <= 28 "
-            "English characters) stating the concrete mechanism(s) introduced or combined."
+            "Plain-language node title within 64 display cells (<= 32 Chinese characters or <= 64 "
+            "English characters) stating clearly what mechanism is introduced or combined."
         ),
     )
 
     @field_validator("name")
     @classmethod
     def validate_card_name(cls, value: str) -> str:
-        """Enforce `<= 28` display cells on node names so graph cards never truncate."""
+        """Enforce `<= 64` display cells on node names so titles stay concise and readable."""
         width = cell_len(value)
         if width > MAX_EXPLORATION_NAME_CELLS:
             raise ValueError(
                 f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
-                "display cells (at most 14 Chinese characters or 28 English characters) so node cards "
-                "never truncate."
+                "display cells (at most 32 Chinese characters or 64 English characters) in plain "
+                "natural words."
             )
         return value
+
     description: RequiredText = Field(
         description=(
             "Concise Markdown executive lead displayed at the top of `Work progress -> Proposal` "
@@ -208,7 +229,10 @@ class ExplorationSubmission(BaseModel):
     )
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
-        description="IDs of the direct parents. The initial baseline has no parents.",
+        description=(
+            "Ordered direct parent IDs where `parent_exploration_ids[0]` is the primary parent "
+            "whose checkout initializes the candidate workspace. The initial baseline has no parents."
+        ),
     )
     code_workspace_path: RequiredText | None = Field(
         default=None,
@@ -256,6 +280,14 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Source `<session> #<id>` when adopted from a `--reference` session.",
     )
+    required_parent_exploration_id: SingleLineText | None = Field(
+        default=None,
+        description="Assigned continuation parent ID that must remain in `parent_exploration_ids` across updates and retries.",
+    )
+    provisioned_from_parent_id: SingleLineText | None = Field(
+        default=None,
+        description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",
+    )
     started_at_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
@@ -291,10 +323,19 @@ class ExplorationItem(ExplorationSubmission):
         default_factory=list,
         description="Completed exploratory stage durations (in seconds) archived before the current stage.",
     )
+    prior_stage_unit_durations: list[int] = Field(
+        default_factory=list,
+        description="Completed exploratory stage resource-unit-seconds archived before the current stage.",
+    )
     experiment_duration_seconds: int | None = Field(
         default=None,
         ge=0,
         description="Measured wall-clock duration in seconds of the latest completed experiment run.",
+    )
+    experiment_unit_seconds: int | None = Field(
+        default=None,
+        ge=0,
+        description="Measured resource-unit-seconds (`wall_seconds * leased_units`) of the latest completed run.",
     )
     experiment_result: RequiredText | None = Field(
         default=None, description="The Experimenter's report for this evaluation."
@@ -313,6 +354,23 @@ class ExplorationItem(ExplorationSubmission):
     experimenter_name: SingleLineText | None = None
     experimenter_model: SingleLineText | None = None
     workflow_source: SingleLineText | None = None
+    submitted_workspace_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint captured when implementation was submitted.",
+    )
+    verified_workspace_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint captured when the latest measurement settled.",
+    )
+
+    def drifted_during_measurement(self) -> bool:
+        """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
+        return (
+            self.verified_workspace_fingerprint is None
+            and self.submitted_workspace_fingerprint is not None
+            and not self.cleanup_pending
+            and any(m.status in ("valid", "reference") for m in self.measurements)
+        )
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -321,6 +379,8 @@ class ExplorationItem(ExplorationSubmission):
         Consumed by `submit_next_action` and reporting views so Explorers only adopt
         workload conditions backed exclusively by valid measurements.
         """
+        if not self.experiment_result:
+            return []
         valid: dict[str, bool] = {}
         for measurement in self.measurements:
             condition = measurement.condition
@@ -332,6 +392,27 @@ class ExplorationItem(ExplorationSubmission):
         return sum(s for s in self.prior_stage_durations if s > 0) + (
             self.experiment_duration_seconds or 0
         )
+
+    def total_experiment_unit_seconds(self) -> int:
+        """Return cumulative measured resource-unit-seconds across all completed stages."""
+        unit_scale = max(1, self.required_units)
+        prior_units = 0
+        for idx, stage_secs in enumerate(self.prior_stage_durations):
+            stage_unit_secs = (
+                self.prior_stage_unit_durations[idx]
+                if idx < len(self.prior_stage_unit_durations)
+                else 0
+            )
+            if stage_unit_secs > 0:
+                prior_units += stage_unit_secs
+            elif stage_secs > 0:
+                prior_units += stage_secs * unit_scale
+        latest_units = (
+            self.experiment_unit_seconds
+            if self.experiment_unit_seconds is not None
+            else (self.experiment_duration_seconds or 0) * unit_scale
+        )
+        return prior_units + max(0, latest_units)
 
     def node_duration_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return total active session seconds spent on this node (start -> settle or live clock).
@@ -400,7 +481,7 @@ class ExplorationPool:
     ) -> None:
         """Bind `<workspace>/explorations`, initializing SQLite tables unless `read_only` is True.
 
-        Called in read-write mode by `DefaultWorkflow.__init__` and in read-only mode
+        Called in read-write mode by `TaskDefaultWorkflow.__init__` and in read-only mode
         by `WorkProgressApp` so inspecting a session never creates or alters files on disk.
         """
         self.workspace = workspace.resolve()
@@ -492,22 +573,31 @@ class ExplorationPool:
                 raise FileExistsError(f"Exploration {exploration_id!r} already exists.")
 
             # Stage 2: Enforce DAG acyclicity, optionally allocate matching workspace, and insert row.
-            validate_parent_links(
-                database, exploration_id, exploration.parent_exploration_ids
-            )
+            validate_parent_links(database, exploration_id, exploration.parent_exploration_ids)
             directory = self.item_directory(exploration_id, exploration.name)
             updates: dict[str, object] = {"exploration_id": exploration_id}
             if exploration.code_workspace_path is None and workspace_root is not None:
                 allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
                 updates["code_workspace_path"] = str(allocated_ws)
             now = self.sample_elapsed_seconds()
-            if exploration.started_at_seconds is None and not exploration.reused_from and now is not None:
+            if (
+                exploration.started_at_seconds is None
+                and not exploration.reused_from
+                and now is not None
+            ):
                 updates["started_at_seconds"] = round(now, 3)
-            if (exploration.measurements or exploration.experiment_result is not None) and not exploration.reused_from:
-                start_ref = float(updates.get("started_at_seconds", exploration.started_at_seconds) or 0.0)
+            if (
+                exploration.measurements or exploration.experiment_result is not None
+            ) and not exploration.reused_from:
+                raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
+                start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
                 if exploration.measured_at_seconds is None and now is not None:
                     updates["measured_at_seconds"] = round(max(now, start_ref), 3)
-                if exploration.evaluation_step is None and exploration.measurements and exploration_id != "0":
+                if (
+                    exploration.evaluation_step is None
+                    and exploration.measurements
+                    and exploration_id != "0"
+                ):
                     updates["evaluation_step"] = self.next_evaluation_step(database)
             if (
                 exploration.status in ("mature", "retired", "rejected")
@@ -515,8 +605,10 @@ class ExplorationPool:
                 and not exploration.reused_from
                 and now is not None
             ):
-                start_ref = float(updates.get("started_at_seconds", exploration.started_at_seconds) or 0.0)
-                meas_ref = float(updates.get("measured_at_seconds", exploration.measured_at_seconds) or 0.0)
+                raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
+                raw_meas = updates.get("measured_at_seconds", exploration.measured_at_seconds)
+                start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
+                meas_ref = float(raw_meas) if isinstance(raw_meas, int | float) else 0.0
                 updates["completed_at_seconds"] = round(max(now, meas_ref, start_ref), 3)
 
             item = exploration.model_copy(update=updates)
@@ -526,18 +618,26 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, started_at_seconds, measured_at_seconds,
                     completed_at_seconds, evaluation_step, prior_stage_evaluations,
-                    parent_exploration_ids, code_workspace_path, experiment_spec,
+                    parent_exploration_ids, required_parent_exploration_id,
+                    provisioned_from_parent_id, code_workspace_path,
+                    submitted_workspace_fingerprint, verified_workspace_fingerprint,
+                    experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
-                    experiment_duration_seconds, required_units, target_metrics, experiment_result,
+                    prior_stage_unit_durations, experiment_duration_seconds,
+                    experiment_unit_seconds, required_units, target_metrics, experiment_result,
                     experiment_summary, measurements, analysis_summary, adopted_conditions,
                     workgroup_name, explorer_name, explorer_model, checker_name, checker_model,
                     experimenter_name, experimenter_model, workflow_source)
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
-                           :parent_exploration_ids, :code_workspace_path, :experiment_spec,
+                           :parent_exploration_ids, :required_parent_exploration_id,
+                           :provisioned_from_parent_id, :code_workspace_path,
+                           :submitted_workspace_fingerprint, :verified_workspace_fingerprint,
+                           :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
-                           :experiment_duration_seconds, :required_units, :target_metrics, :experiment_result,
+                           :prior_stage_unit_durations, :experiment_duration_seconds,
+                           :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
                            :experiment_summary, :measurements, :analysis_summary, :adopted_conditions,
                            :workgroup_name, :explorer_name, :explorer_model, :checker_name, :checker_model,
                            :experimenter_name, :experimenter_model, :workflow_source)""",
@@ -635,19 +735,14 @@ class ExplorationPool:
                 and not is_reused
                 and now is not None
             ):
-                meas_ref = float(
-                    timing_patches.get("measured_at_seconds", candidate.measured_at_seconds) or 0.0
-                )
+                raw_meas = timing_patches.get("measured_at_seconds", candidate.measured_at_seconds)
+                meas_ref = float(raw_meas) if isinstance(raw_meas, int | float) else 0.0
                 timing_patches["completed_at_seconds"] = round(
                     max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
                 )
-            updated = (
-                candidate.model_copy(update=timing_patches) if timing_patches else candidate
-            )
+            updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
             if updated.parent_exploration_ids != item.parent_exploration_ids:
-                validate_parent_links(
-                    database, exploration_id, updated.parent_exploration_ids
-                )
+                validate_parent_links(database, exploration_id, updated.parent_exploration_ids)
             parents = {}
             if parent_entries:
                 ancestors = ancestor_ids_for_parents(database, updated.parent_exploration_ids)
@@ -665,8 +760,8 @@ class ExplorationPool:
             previous = self.item_directory(exploration_id, item.name)
             directory = self.item_directory(exploration_id, updated.name)
             if directory != previous:
-                previous.rename(directory)
-                undo.callback(directory.rename, previous)
+                replace_path(previous, directory)
+                undo.callback(replace_path, directory, previous)
             progress = directory / PROGRESS_FILENAME
             before, after = progress_markdown(item), progress_markdown(updated)
             if before != after:
@@ -679,9 +774,11 @@ class ExplorationPool:
             for parent_id, (parent, entry) in parents.items():
                 parent_directory = self.item_directory(parent_id, parent.name)
                 link = f"../{quote(directory.name)}/{EXPLORATION_RECORD_FILENAME}"
-                self.append_record_file(parent_directory / EXPLORATION_RECORD_FILENAME, (
-                    f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"
-                ), undo)
+                self.append_record_file(
+                    parent_directory / EXPLORATION_RECORD_FILENAME,
+                    (f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"),
+                    undo,
+                )
         return updated
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
@@ -728,10 +825,15 @@ class ExplorationPool:
                     frontier.extend(parent_item.parent_exploration_ids)
             return ancestors
 
-    def list(self, task_revision_number: int | None = None) -> list[ExplorationItem]:
-        """Return all exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
+    def list(
+        self,
+        task_revision_number: int | None = None,
+        *,
+        statuses: Collection[ExplorationItemStatus] | None = None,
+    ) -> list[ExplorationItem]:
+        """Return matching exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
 
-        Consumed by `DefaultWorkflow.finalize_progress`, `write_task_report`, and
+        Consumed by `TaskDefaultWorkflow.finalize_progress`, `write_task_report`, and
         `submit_exploration_item` workspace-claim checks.
         """
         with self.cache_lock:
@@ -739,12 +841,14 @@ class ExplorationPool:
                 items = self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return []
-            if task_revision_number is None:
-                return [item.model_copy(deep=True) for item in items]
             return [
                 item.model_copy(deep=True)
                 for item in items
-                if item.task_revision_number == task_revision_number
+                if (
+                    task_revision_number is None
+                    or item.task_revision_number == task_revision_number
+                )
+                and (statuses is None or item.status in statuses)
             ]
 
     def is_empty(self) -> bool:
@@ -774,6 +878,9 @@ class ExplorationPool:
         record_entry: str,
         required_units: int | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
+        parent_exploration_ids: builtins.list[str] | None = None,
+        submitted_workspace_fingerprint: str | None = None,
+        parent_entries: Mapping[str, str] | None = None,
     ) -> ExplorationItem:
         """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
 
@@ -782,9 +889,11 @@ class ExplorationPool:
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> verify `not cleanup_pending` & unfinalized
+                --> validate any updated `parent_exploration_ids` & `parent_entries`
                 --> clear prior commands/estimate/report/measurements & set `status="exploring"`
                 --> rename existing `experiment_report.json` to `experiment_report.attempt-<k>.json`
-                --> rewrite `progress.md` & append `record_entry` --> COMMIT --> fire `on_update`
+                --> rewrite `progress.md`, append `record_entry`, & append ancestor notes
+                --> COMMIT --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
@@ -800,6 +909,7 @@ class ExplorationPool:
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
+                "experiment_unit_seconds": None,
                 "measured_at_seconds": None,
                 "completed_at_seconds": None,
                 "evaluation_step": None,
@@ -808,14 +918,29 @@ class ExplorationPool:
                 "measurements": [],
                 "analysis_summary": None,
                 "adopted_conditions": [],
+                "submitted_workspace_fingerprint": submitted_workspace_fingerprint,
+                "verified_workspace_fingerprint": None,
             }
             if required_units is not None:
                 changes["required_units"] = required_units
             if target_metrics is not None:
                 changes["target_metrics"] = target_metrics
+            if parent_exploration_ids is not None:
+                changes["parent_exploration_ids"] = parent_exploration_ids
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
             )
+            if updated.parent_exploration_ids != item.parent_exploration_ids:
+                validate_parent_links(database, exploration_id, updated.parent_exploration_ids)
+            parents = {}
+            if parent_entries:
+                ancestors = ancestor_ids_for_parents(database, updated.parent_exploration_ids)
+                for parent_id, entry in parent_entries.items():
+                    if parent_id not in ancestors:
+                        raise ValueError(
+                            f"Exploration {parent_id!r} is not an ancestor of {exploration_id!r}."
+                        )
+                    parents[parent_id] = self.fetch_item(database, parent_id), entry
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
@@ -823,19 +948,18 @@ class ExplorationPool:
             report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             if report_file.exists() or report_md.exists():
                 attempt = 1
-                while (
-                    (directory / f"experiment_report.attempt-{attempt}.json").exists()
-                    or (directory / f"experiment_report.attempt-{attempt}.md").exists()
-                ):
+                while (directory / f"experiment_report.attempt-{attempt}.json").exists() or (
+                    directory / f"experiment_report.attempt-{attempt}.md"
+                ).exists():
                     attempt += 1
                 if report_file.exists():
                     archived = directory / f"experiment_report.attempt-{attempt}.json"
-                    report_file.rename(archived)
-                    undo.callback(archived.rename, report_file)
+                    replace_path(report_file, archived)
+                    undo.callback(replace_path, archived, report_file)
                 if report_md.exists():
                     archived_md = directory / f"experiment_report.attempt-{attempt}.md"
-                    report_md.rename(archived_md)
-                    undo.callback(archived_md.rename, report_md)
+                    replace_path(report_md, archived_md)
+                    undo.callback(replace_path, archived_md, report_md)
 
             progress = directory / PROGRESS_FILENAME
             before, after = progress_markdown(item), progress_markdown(updated)
@@ -843,8 +967,14 @@ class ExplorationPool:
                 write_private_text(progress, after)
                 undo.callback(write_private_text, progress, before)
             if record_entry:
+                self.append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
+            for parent_id, (parent, entry) in parents.items():
+                parent_directory = self.item_directory(parent_id, parent.name)
+                link = f"../{quote(directory.name)}/{EXPLORATION_RECORD_FILENAME}"
                 self.append_record_file(
-                    directory / EXPLORATION_RECORD_FILENAME, record_entry, undo
+                    parent_directory / EXPLORATION_RECORD_FILENAME,
+                    (f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"),
+                    undo,
                 )
         return updated
 
@@ -884,7 +1014,25 @@ class ExplorationPool:
                 if had_experiment
                 else 0
             )
+            stage_unit_seconds = (
+                (
+                    item.experiment_unit_seconds
+                    if item.experiment_unit_seconds is not None
+                    else stage_seconds * max(1, item.required_units)
+                )
+                if had_experiment
+                else 0
+            )
             stage_number = len(item.prior_stage_durations) + 1
+            padded_prior_units = [
+                *item.prior_stage_unit_durations,
+                *(
+                    item.prior_stage_durations[i] * max(1, item.required_units)
+                    for i in range(
+                        len(item.prior_stage_unit_durations), len(item.prior_stage_durations)
+                    )
+                ),
+            ]
             prior_evals = list(item.prior_stage_evaluations)
             if had_experiment and item.measurements:
                 prior_evals.append(
@@ -902,16 +1050,20 @@ class ExplorationPool:
                 "experiment_commands": [],
                 "estimated_seconds": None,
                 "experiment_duration_seconds": None,
+                "experiment_unit_seconds": None,
                 "measured_at_seconds": None,
                 "completed_at_seconds": None,
                 "evaluation_step": None,
                 "prior_stage_durations": [*item.prior_stage_durations, stage_seconds],
+                "prior_stage_unit_durations": [*padded_prior_units, stage_unit_seconds],
                 "prior_stage_evaluations": prior_evals,
                 "experiment_result": None,
                 "experiment_summary": None,
                 "measurements": [],
                 "analysis_summary": None,
                 "adopted_conditions": [],
+                "submitted_workspace_fingerprint": None,
+                "verified_workspace_fingerprint": None,
             }
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
@@ -927,27 +1079,28 @@ class ExplorationPool:
                 stem = f"experiment_report.stage-{stage_number}-{tag}"
                 archived_stem = stem
                 suffix = 2
-                while (
-                    (directory / f"{archived_stem}.json").exists()
-                    or (directory / f"{archived_stem}.md").exists()
-                ):
+                while (directory / f"{archived_stem}.json").exists() or (
+                    directory / f"{archived_stem}.md"
+                ).exists():
                     archived_stem = f"{stem}-{suffix}"
                     suffix += 1
                 if report_file.exists():
                     archived = directory / f"{archived_stem}.json"
-                    report_file.rename(archived)
-                    undo.callback(archived.rename, report_file)
+                    replace_path(report_file, archived)
+                    undo.callback(replace_path, archived, report_file)
                     archived_name = archived.name
                 if report_md.exists():
                     archived_md = directory / f"{archived_stem}.md"
-                    report_md.rename(archived_md)
-                    undo.callback(archived_md.rename, report_md)
+                    replace_path(report_md, archived_md)
+                    undo.callback(replace_path, archived_md, report_md)
                     if archived_name is None:
                         archived_name = archived_md.name
 
             if had_experiment:
                 archive_summary = (
-                    item.experiment_summary or item.analysis_summary or "Completed exploratory stage"
+                    item.experiment_summary
+                    or item.analysis_summary
+                    or "Completed exploratory stage"
                 )
                 duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
             else:
@@ -1002,9 +1155,7 @@ class ExplorationPool:
         if not clean_reason:
             raise ValueError("Measurement invalidation requires a non-empty reason.")
         target_conds = (
-            {c.strip() for c in conditions if c and c.strip()}
-            if conditions is not None
-            else None
+            {c.strip() for c in conditions if c and c.strip()} if conditions is not None else None
         )
 
         with self.write_transaction() as (database, undo):
@@ -1030,7 +1181,7 @@ class ExplorationPool:
                         )
                         tag = f"[invalidated {row.status} ({prior_val}): {clean_reason}]"
                         ev = row.evidence or ""
-                        new_ev = ev if "[invalidated " in ev else f"{ev} {tag}".strip()
+                        new_ev = ev if tag in ev else f"{ev} {tag}".strip()
                         rewritten.append(
                             row.model_copy(
                                 update={
@@ -1061,21 +1212,76 @@ class ExplorationPool:
                 return []
 
             affected_set = set(affected_conditions)
-            remaining_adopted = [
-                c for c in item.adopted_conditions if c not in affected_set
-            ]
+            remaining_adopted = [c for c in item.adopted_conditions if c not in affected_set]
+            new_status = item.status
+            new_stop_reason = item.branch_stop_reason
+            if (
+                exploration_id != BASELINE_ID
+                and item.status == "mature"
+                and bool(new_measurements)
+                and not remaining_adopted
+                and not any(m.status == "valid" for m in new_measurements)
+            ):
+                new_status = "retired"
+                if not new_stop_reason:
+                    new_stop_reason = (
+                        f"Demoted after all valid measurements were invalidated: {clean_reason}"
+                    )
+            remaining_verified_fp = (
+                item.verified_workspace_fingerprint
+                if any(m.status in ("valid", "reference") for m in new_measurements)
+                else None
+            )
             updated = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
                     "exploration_id": exploration_id,
+                    "status": new_status,
+                    "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
                     "prior_stage_evaluations": new_prior_evals,
                     "adopted_conditions": remaining_adopted,
+                    "verified_workspace_fingerprint": remaining_verified_fp,
                 }
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
+            if active_changed:
+                report_json = directory / EXPERIMENT_REPORT_FILENAME
+                if report_json.is_file():
+                    with suppress(OSError, ValueError):
+                        before_json = report_json.read_text(encoding="utf-8")
+                        parsed_json = json.loads(before_json)
+                        if isinstance(parsed_json, dict):
+                            parsed_json["measurements"] = [
+                                m.model_dump(mode="json") for m in new_measurements
+                            ]
+                            after_json = (
+                                json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            )
+                            if after_json != before_json:
+                                write_private_text(report_json, after_json)
+                                undo.callback(write_private_text, report_json, before_json)
+            if prior_changed:
+                stage_by_num = {rec.stage: rec.measurements for rec in new_prior_evals}
+                for stage_num, stage_rows in stage_by_num.items():
+                    for stage_file in sorted(
+                        directory.glob(f"experiment_report.stage-{stage_num}-*.json")
+                    ):
+                        with suppress(OSError, ValueError):
+                            before_stage = stage_file.read_text(encoding="utf-8")
+                            parsed_stage = json.loads(before_stage)
+                            if isinstance(parsed_stage, dict):
+                                parsed_stage["measurements"] = [
+                                    m.model_dump(mode="json") for m in stage_rows
+                                ]
+                                after_stage = (
+                                    json.dumps(parsed_stage, indent=2, ensure_ascii=False) + "\n"
+                                )
+                                if after_stage != before_stage:
+                                    write_private_text(stage_file, after_stage)
+                                    undo.callback(write_private_text, stage_file, before_stage)
             cond_txt = ", ".join(f"`{c}`" for c in affected_conditions)
             self.append_record_file(
                 directory / EXPLORATION_RECORD_FILENAME,
@@ -1089,7 +1295,9 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return affected_conditions
 
-    def active_items_summary(self, *, exclude_id: str | None = None) -> builtins.list[dict[str, object]]:
+    def active_items_summary(
+        self, *, exclude_id: str | None = None
+    ) -> builtins.list[dict[str, object]]:
         """Return compact read-only descriptors for in-flight pool items (`pending_confirmation`..`experimenting`).
 
         Called by workflow agents when rendering direction-selection and review prompts so
@@ -1143,10 +1351,22 @@ class ExplorationPool:
                     seen.add(key)
                     ordered_keys.append(key)
 
-            settled_non_base_indices = [
+            def completion_order_key(idx: int) -> tuple[int, float, int]:
+                it = items[idx]
+                if it.completed_at_seconds is not None:
+                    return (0, float(it.completed_at_seconds), idx)
+                if it.measured_at_seconds is not None:
+                    return (0, float(it.measured_at_seconds), idx)
+                if it.evaluation_step is not None:
+                    return (1, float(it.evaluation_step), idx)
+                return (2, float(idx), idx)
+
+            settled_session_non_base_indices = [
                 idx
                 for idx, item in enumerate(items)
-                if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+                if item.exploration_id != BASELINE_ID
+                and item.reused_from is None
+                and item.status in ("mature", "retired")
             ]
             status_by_id = {
                 item.exploration_id: item.status
@@ -1178,46 +1398,43 @@ class ExplorationPool:
                     ):
                         best_obs = obs
 
-                # Track any final-stage `status == "reference"` observation on a `#0`-anchored
-                # comparison key that strictly exceeds both `#0` and the strongest `valid` node
-                # so partial-sweep or screen near-winners stay visible and retain their checkouts
-                # until a full `valid` evaluation matches or surpasses them.
+                # Track any final-stage `status == "reference"` observation that strictly exceeds
+                # `#0` and the strongest `valid` node (or leads all `"reference"` observations when
+                # no `"valid"` anchor exists yet) so fast-screen winners stay visible and keep
+                # their checkouts until a full `valid` evaluation matches or surpasses them.
                 best_ref_obs: Observation | None = None
                 best_ref_oriented: float | None = None
+                valid_floor: float | None = None
                 if resolved is not None:
-                    base_oriented = (
-                        resolved.value if direction == "higher" else -resolved.value
-                    )
+                    base_oriented = resolved.value if direction == "higher" else -resolved.value
                     valid_floor = (
                         max(base_oriented, best_oriented)
                         if best_oriented is not None
                         else base_oriented
                     )
-                    for obs in observations:
-                        if (
-                            obs.exploration_id == BASELINE_ID
-                            or obs.measurement.status != "reference"
-                            or obs.measurement.value is None
-                            or status_by_id.get(obs.exploration_id) == "rejected"
-                        ):
-                            continue
-                        val = obs.measurement.value
-                        oriented = val if direction == "higher" else -val
-                        if oriented <= valid_floor:
-                            continue
-                        if (
-                            best_ref_obs is None
-                            or best_ref_oriented is None
-                            or oriented > best_ref_oriented
-                        ):
-                            best_ref_obs = obs
-                            best_ref_oriented = oriented
+                elif best_oriented is not None:
+                    valid_floor = best_oriented
+                for obs in observations:
+                    if (
+                        obs.exploration_id == BASELINE_ID
+                        or obs.measurement.status != "reference"
+                        or obs.measurement.value is None
+                        or status_by_id.get(obs.exploration_id) == "rejected"
+                    ):
+                        continue
+                    val = obs.measurement.value
+                    oriented = val if direction == "higher" else -val
+                    if valid_floor is not None and oriented <= valid_floor:
+                        continue
+                    if (
+                        best_ref_obs is None
+                        or best_ref_oriented is None
+                        or oriented > best_ref_oriented
+                    ):
+                        best_ref_obs = obs
+                        best_ref_oriented = oriented
 
-                best_value = (
-                    best_obs.measurement.value
-                    if best_obs is not None
-                    else None
-                )
+                best_value = best_obs.measurement.value if best_obs is not None else None
                 best_source = f"#{best_obs.exploration_id}" if best_obs is not None else None
                 best_gain = (
                     improvement_percent(best_obs.measurement, resolved)
@@ -1234,11 +1451,7 @@ class ExplorationPool:
                     f"#{best_ref_obs.exploration_id}" if best_ref_obs is not None else None
                 )
                 best_ref_vs_baseline: str | None = None
-                if (
-                    best_ref_value is not None
-                    and resolved is not None
-                    and resolved.value != 0
-                ):
+                if best_ref_value is not None and resolved is not None and resolved.value != 0:
                     ref_change = (
                         best_ref_value - resolved.value
                         if direction == "higher"
@@ -1247,11 +1460,20 @@ class ExplorationPool:
                     best_ref_vs_baseline = format_improvement_percent(
                         ref_change / abs(resolved.value) * 100.0
                     )
-                settled_since_best = (
-                    sum(1 for idx in settled_non_base_indices if idx > best_obs.index)
-                    if best_obs is not None
-                    else 0
-                )
+                if best_obs is None:
+                    settled_since_best = 0
+                elif (
+                    best_obs.exploration_id == BASELINE_ID
+                    or items[best_obs.index].reused_from is not None
+                ):
+                    settled_since_best = len(settled_session_non_base_indices)
+                else:
+                    best_key = completion_order_key(best_obs.index)
+                    settled_since_best = sum(
+                        1
+                        for idx in settled_session_non_base_indices
+                        if idx != best_obs.index and completion_order_key(idx) > best_key
+                    )
                 row: dict[str, object] = {
                     "condition": condition,
                     "metric": metric,
@@ -1280,29 +1502,6 @@ class ExplorationPool:
             self.cached_catalog = tuple(catalog)
             return [dict(row) for row in self.cached_catalog]
 
-    def shares_workspace_checkout(self, exploration_id: str, resolved_checkout: Path) -> bool:
-        """Return True if any other non-rejected item references `resolved_checkout`."""
-        with self.cache_lock:
-            try:
-                items = self.refresh_snapshot_cache(require_db=False)
-            except FileNotFoundError:
-                return False
-            for other in items:
-                if (
-                    other.exploration_id == exploration_id
-                    or other.status == "rejected"
-                    or not other.code_workspace_path
-                ):
-                    continue
-                other_ws = Path(other.code_workspace_path)
-                with suppress(OSError):
-                    if other_ws.exists() and resolved_checkout.exists():
-                        if samestat(other_ws.stat(), resolved_checkout.stat()):
-                            return True
-                        continue
-                if other_ws.resolve() == resolved_checkout:
-                    return True
-            return False
     # ------------------------------------------------------------------
     # Live session progress and viewer polling
     # ------------------------------------------------------------------
@@ -1317,10 +1516,18 @@ class ExplorationPool:
             with self.connection() as database, database:
                 database.execute("BEGIN")
                 validate_exploration_schema(database)
-                items = self.read_items(database)
+                items = self.read_items(database, session_directory=self.directory.parent)
                 row = database.execute("SELECT * FROM session_progress").fetchone()
-                slots = None if row["explorer_quota"] is None else (row["active_explorers"], row["explorer_quota"])
-                return items, SessionProgress(slots, row["experiment_blocker"], frozenset(json.loads(row["blocked_experiments"])))
+                slots = (
+                    None
+                    if row["explorer_quota"] is None
+                    else (row["active_explorers"], row["explorer_quota"])
+                )
+                return items, SessionProgress(
+                    slots,
+                    row["experiment_blocker"],
+                    frozenset(json.loads(row["blocked_experiments"])),
+                )
         except FileNotFoundError:
             return [], SessionProgress()
 
@@ -1403,14 +1610,12 @@ class ExplorationPool:
             name = self.get(exploration_id).name
         return (self.item_directory(exploration_id, name) / filename).absolute()
 
-    def exploration_record_path(
-        self, exploration_id: str, *, name: str | None = None
-    ) -> Path:
+    def exploration_record_path(self, exploration_id: str, *, name: str | None = None) -> Path:
         """Return the absolute path to `exploration_id`'s `record.md` file."""
         return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
 
     @contextmanager
-    def connection(self, *, check_same_thread: bool = True) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, check_same_thread: bool = True) -> Generator[sqlite3.Connection]:
         """Open a SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
         mode = "ro" if self.read_only else "rwc"
         uri = f"{self.database_path.resolve().as_uri()}?mode={mode}"
@@ -1431,8 +1636,10 @@ class ExplorationPool:
 
     @contextmanager
     def write_transaction(
-        self, *, notify: bool = True,
-    ) -> Iterator[tuple[sqlite3.Connection, ExitStack]]:
+        self,
+        *,
+        notify: bool = True,
+    ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
         Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed
@@ -1463,7 +1670,9 @@ class ExplorationPool:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
                 with self.connection() as database:
-                    items = tuple(self.read_items(database))
+                    items = tuple(
+                        self.read_items(database, session_directory=self.directory.parent)
+                    )
                 self.cached_all_items = items
                 self.cached_items_by_id = {
                     item.exploration_id: item for item in items if item.exploration_id is not None
@@ -1475,7 +1684,7 @@ class ExplorationPool:
         if token is not None and token == self.cached_token:
             return self.cached_all_items
         with self.connection() as database:
-            items = tuple(self.read_items(database))
+            items = tuple(self.read_items(database, session_directory=self.directory.parent))
             post_token = database_commit_token(self.database_path)
         self.cached_all_items = items
         self.cached_items_by_id = {
@@ -1485,22 +1694,21 @@ class ExplorationPool:
         self.cached_token = post_token if post_token == token else None
         return self.cached_all_items
 
-    def fetch_item(
-        self, database: sqlite3.Connection, exploration_id: str
-    ) -> ExplorationItem:
+    def fetch_item(self, database: sqlite3.Connection, exploration_id: str) -> ExplorationItem:
         """Decode one `ExplorationItem` inside `database`'s active transaction."""
         row = database.execute(
             "SELECT * FROM explorations WHERE exploration_id = ?", (exploration_id,)
         ).fetchone()
         if row is None:
-            raise FileNotFoundError(
-                f"Exploration {exploration_id!r} not found in {self.directory}"
-            )
-        return item_from_row(row)
+            raise FileNotFoundError(f"Exploration {exploration_id!r} not found in {self.directory}")
+        return item_from_row(row, session_directory=self.directory.parent)
 
     @staticmethod
     def read_items(
-        database: sqlite3.Connection, task_revision_number: int | None = None
+        database: sqlite3.Connection,
+        task_revision_number: int | None = None,
+        *,
+        session_directory: Path | None = None,
     ) -> builtins.list[ExplorationItem]:
         """Query exploration items in numeric-then-lexical ID order within `database`'s snapshot."""
         query = "SELECT * FROM explorations"
@@ -1510,7 +1718,10 @@ class ExplorationPool:
         query += """ ORDER BY exploration_id GLOB '*[^0-9]*',
             CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN length(ltrim(exploration_id, '0')) END,
             CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN ltrim(exploration_id, '0') END, exploration_id"""
-        return [item_from_row(row) for row in database.execute(query, parameters)]
+        return [
+            item_from_row(row, session_directory=session_directory)
+            for row in database.execute(query, parameters)
+        ]
 
     @staticmethod
     def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
@@ -1535,7 +1746,11 @@ class ExplorationPool:
                 description TEXT NOT NULL,
                 status TEXT NOT NULL,
                 parent_exploration_ids TEXT NOT NULL,
+                required_parent_exploration_id TEXT,
+                provisioned_from_parent_id TEXT,
                 code_workspace_path TEXT,
+                submitted_workspace_fingerprint TEXT,
+                verified_workspace_fingerprint TEXT,
                 experiment_spec TEXT,
                 experiment_result TEXT,
                 branch_stop_reason TEXT,
@@ -1549,7 +1764,9 @@ class ExplorationPool:
                 experiment_commands TEXT NOT NULL DEFAULT '[]',
                 estimated_seconds INTEGER,
                 prior_stage_durations TEXT NOT NULL DEFAULT '[]',
+                prior_stage_unit_durations TEXT NOT NULL DEFAULT '[]',
                 experiment_duration_seconds INTEGER,
+                experiment_unit_seconds INTEGER,
                 required_units INTEGER NOT NULL DEFAULT 1,
                 target_metrics TEXT NOT NULL DEFAULT '[]',
                 experiment_summary TEXT,
@@ -1569,9 +1786,9 @@ class ExplorationPool:
                 row["name"]
                 for row in database.execute("PRAGMA table_info(explorations)").fetchall()
             }
-            for col_name in ADDITIVE_MODEL_COLUMNS:
+            for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
                 if col_name not in existing_cols:
-                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} TEXT")
+                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
             validate_exploration_schema(database)
             database.execute("""CREATE TABLE IF NOT EXISTS session_progress (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1650,10 +1867,9 @@ def validate_parent_links(
 def validate_exploration_schema(database: sqlite3.Connection) -> None:
     """Verify that the `explorations` SQLite table matches `EXPECTED_EXPLORATION_COLUMNS`."""
     columns = {
-        row["name"]
-        for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+        row["name"] for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
-    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_MODEL_COLUMNS)
+    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
     if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
         raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
 
@@ -1688,7 +1904,32 @@ def format_compact_duration(seconds: int) -> str:
 def progress_markdown(item: ExplorationItem) -> str:
     """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
     parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
+    primary_parent_id = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+    provisioned_note = ""
+    if item.provisioned_from_parent_id:
+        if primary_parent_id is not None and item.provisioned_from_parent_id != primary_parent_id:
+            provisioned_note = (
+                f" (workspace provisioned from `#{item.provisioned_from_parent_id}`; "
+                f"fallback from primary `#{primary_parent_id}`)"
+            )
+        elif len(item.parent_exploration_ids) > 1:
+            provisioned_note = (
+                f" (workspace provisioned from primary `#{item.provisioned_from_parent_id}`)"
+            )
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
+    fp_line = ""
+    if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
+        if item.drifted_during_measurement():
+            fp_line = (
+                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}` "
+                "(drifted during measurement; re-measure required)\n"
+            )
+        elif item.verified_workspace_fingerprint:
+            fp_line = f"- Workspace fingerprint: verified `{item.verified_workspace_fingerprint}`\n"
+        else:
+            fp_line = (
+                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}`\n"
+            )
     node_dur = item.node_duration_seconds()
     node_duration_line = (
         f"- Node duration: {format_seconds(node_dur)}\n"
@@ -1702,11 +1943,13 @@ def progress_markdown(item: ExplorationItem) -> str:
         timing_details.append(f"actual: {format_seconds(item.experiment_duration_seconds)}")
     if item.prior_stage_durations:
         prior_labels = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        prior_text = " -> ".join(prior_labels) if prior_labels else f"{len(item.prior_stage_durations)} stage(s)"
+        prior_text = (
+            " -> ".join(prior_labels)
+            if prior_labels
+            else f"{len(item.prior_stage_durations)} stage(s)"
+        )
         timing_details.append(f"prior stages: {prior_text}")
-    timing_line = (
-        f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
-    )
+    timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
@@ -1727,14 +1970,16 @@ def progress_markdown(item: ExplorationItem) -> str:
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
         f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
-        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
+        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n{fp_line}{node_duration_line}{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
     if item.branch_stop_reason:
         sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
     if item.cleanup_pending:
-        sections.append("\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n")
+        sections.append(
+            "\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n"
+        )
     if item.experiment_spec:
         sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
     if item.experiment_commands:
@@ -1786,15 +2031,21 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
             ensure_ascii=False,
         ),
-        "parent_exploration_ids": json.dumps(
-            item.parent_exploration_ids, ensure_ascii=False
-        ),
+        "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
+        "required_parent_exploration_id": item.required_parent_exploration_id,
+        "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": item.code_workspace_path,
+        "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
+        "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,
         "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
+        "prior_stage_unit_durations": json.dumps(
+            item.prior_stage_unit_durations, ensure_ascii=False
+        ),
         "experiment_duration_seconds": item.experiment_duration_seconds,
+        "experiment_unit_seconds": item.experiment_unit_seconds,
         "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
@@ -1802,7 +2053,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         ),
         "experiment_result": item.experiment_result,
         "experiment_summary": item.experiment_summary,
-        "measurements": json.dumps([measurement.model_dump(mode="json") for measurement in item.measurements], ensure_ascii=False),
+        "measurements": json.dumps(
+            [measurement.model_dump(mode="json") for measurement in item.measurements],
+            ensure_ascii=False,
+        ),
         "analysis_summary": item.analysis_summary,
         "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
         "workgroup_name": item.workgroup_name,
@@ -1816,13 +2070,18 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
     }
 
 
-def item_from_row(row: sqlite3.Row) -> ExplorationItem:
+def item_from_row(
+    row: sqlite3.Row,
+    *,
+    session_directory: Path | None = None,
+) -> ExplorationItem:
     """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
     for key in (
         "parent_exploration_ids",
         "experiment_commands",
         "prior_stage_durations",
+        "prior_stage_unit_durations",
         "prior_stage_evaluations",
         "target_metrics",
         "measurements",
@@ -1834,6 +2093,10 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
+    if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
+        fields["code_workspace_path"] = rebase_workspace_path_string(
+            fields["code_workspace_path"], session_directory
+        )
     return ExplorationItem.model_validate(fields)
 
 
@@ -1841,7 +2104,9 @@ def require_record_file(path: Path) -> None:
     """Ensure `path` is an existing regular file with no symlink hops along its path."""
     path = path.absolute()
     if path.resolve(strict=True) != path or not S_ISREG(path.stat().st_mode):
-        raise OSError(f"Expected a regular file at the assigned path, not a link or directory: {path}")
+        raise OSError(
+            f"Expected a regular file at the assigned path, not a link or directory: {path}"
+        )
 
 
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:

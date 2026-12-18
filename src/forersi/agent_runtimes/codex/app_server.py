@@ -6,9 +6,10 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, Literal
@@ -23,6 +24,13 @@ from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+
+__all__ = [
+    "CodexAppServer",
+    "CodexAppServerError",
+    "catalog_context_window",
+    "terminate_process_tree",
+]
 
 
 class CodexAppServerError(RuntimeError):
@@ -166,7 +174,11 @@ class CodexAppServer:
                 initialized = await self.request(
                     "initialize",
                     {
-                        "clientInfo": {"name": "forersi", "title": "ForeRSI", "version": "0.0.1"},
+                        "clientInfo": {
+                            "name": "forersi",
+                            "title": "ForeRSI",
+                            "version": version("forersi"),
+                        },
                         "capabilities": {"experimentalApi": True},
                     },
                 )
@@ -268,7 +280,7 @@ class CodexAppServer:
                 )
 
     @asynccontextmanager
-    async def register_input(self) -> AsyncIterator[str]:
+    async def register_input(self) -> AsyncGenerator[str]:
         """Reserve a `clientUserMessageId` in `pending_inputs`, rolling it back if dispatch fails.
 
         Entered by `CodexAgentRuntime.send_message()` before acquiring `message_lock` so
@@ -406,12 +418,10 @@ class CodexAppServer:
                     response = self.requests.pop(message["id"], None)
                     if response is not None and not response.done():
                         if "error" in message:
-                            response.set_exception(
-                                CodexAppServerError(message["error"]["message"])
-                            )
+                            response.set_exception(CodexAppServerError(message["error"]["message"]))
                         else:
                             response.set_result(message["result"])
-        except Exception as error:  # noqa: BLE001 -- propagate reader failure to RPC and turn waiters.
+        except Exception as error:
             failure = CodexAppServerError(str(error))
             failure.__cause__ = error
         finally:
@@ -475,7 +485,9 @@ class CodexAppServer:
                 self.in_flight_items.clear()
             if self.on_activity is not None:
                 self.on_activity(item_type == "agentMessage")
-            if item_type not in (None, "userMessage", "agentMessage", "reasoning") and item.get("id"):
+            if item_type not in (None, "userMessage", "agentMessage", "reasoning") and item.get(
+                "id"
+            ):
                 self.in_flight_items.add(str(item["id"]))
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
@@ -519,9 +531,7 @@ class CodexAppServer:
         else:
             return
 
-        completed = [
-            client for client, target in self.pending_inputs.items() if target == turn_id
-        ]
+        completed = [client for client, target in self.pending_inputs.items() if target == turn_id]
         if (
             not completed
             and error is not None
@@ -624,7 +634,11 @@ class CodexAppServer:
             return configured
         models = (await self.request("model/list", {"limit": 50})).get("data") or []
         for entry in models:
-            if isinstance(entry, dict) and entry.get("isDefault") and isinstance(entry.get("id"), str):
+            if (
+                isinstance(entry, dict)
+                and entry.get("isDefault")
+                and isinstance(entry.get("id"), str)
+            ):
                 return entry["id"]
         first = models[0] if models and isinstance(models[0], dict) else None
         return first["id"] if first and isinstance(first.get("id"), str) else None

@@ -86,6 +86,22 @@ pub(super) enum ClientMobileTarget {
     Menu(usize),
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ForeRsiViewSwitchHit {
+    pub(super) rect: Rect,
+    pub(super) progress_pane_id: String,
+    pub(super) root_session_dir: String,
+    pub(super) inner_session: Option<String>,
+    pub(super) default_open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ForeRsiInnerToggleHit {
+    pub(super) rect: Rect,
+    pub(super) inner_session: String,
+    pub(super) default_open: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ShellHitMap {
     pub(super) machines: Vec<MachineHit>,
@@ -100,6 +116,8 @@ pub(super) struct ShellHitMap {
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
+    pub(super) fore_rsi_view_switches: Vec<ForeRsiViewSwitchHit>,
+    pub(super) fore_rsi_inner_toggles: Vec<ForeRsiInnerToggleHit>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -121,6 +139,9 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_resume: Rect,
     pub(super) sidebar_pause: Rect,
     pub(super) sidebar_finish: Rect,
+    pub(super) sidebar_budget: Rect,
+    pub(super) fore_rsi_alert_resume: Rect,
+    pub(super) fore_rsi_alert_budget: Rect,
     pub(super) sidebar_detach: Rect,
     pub(super) language_toggle: Rect,
     pub(super) global_launcher: Rect,
@@ -926,6 +947,7 @@ pub(crate) struct ClientShellState {
     pub(super) overlay: Option<ClientShellOverlay>,
     pub(super) previous_pane_id: Option<String>,
     pub(super) pane_mouse_gesture: Option<ClientPaneMouseGesture>,
+    pub(super) last_pane_hover: Option<(bool, String, u16, u16, u8)>,
     pub(super) link_hover: Option<super::link_hover::LinkHover>,
     pub(super) url_click_consumes_until_up: bool,
     /// The host terminal reports key releases (Kitty event types), so text
@@ -1106,6 +1128,7 @@ impl ClientShellState {
             overlay,
             previous_pane_id: None,
             pane_mouse_gesture: None,
+            last_pane_hover: None,
             link_hover: None,
             url_click_consumes_until_up: false,
             host_reports_key_releases: false,
@@ -1347,6 +1370,7 @@ impl ClientShellState {
             .then_some(ClientShellOverlay::Onboarding);
         self.previous_pane_id = None;
         self.pane_mouse_gesture = None;
+        self.last_pane_hover = None;
         self.link_hover = None;
         self.url_click_consumes_until_up = false;
         self.replaying_url_click = false;
@@ -1776,6 +1800,7 @@ impl ClientShellState {
             }) {
                 self.pane_mouse_gesture = None;
             }
+            self.last_pane_hover = None;
             self.hits.popup = None;
             self.endpoint_error = None;
             self.endpoint_error_deadline = None;
@@ -1968,6 +1993,9 @@ impl ClientShellState {
             repaint = true;
         }
         if self.config.fore_rsi {
+            if render::sidebar_fore_rsi::expire_optimistic_deadlines(now) {
+                repaint = true;
+            }
             let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
             if self.fore_rsi_language_is_zh != is_zh {
                 self.fore_rsi_language_is_zh = is_zh;
@@ -1979,10 +2007,16 @@ impl ClientShellState {
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
+        let sidebar_deadline = if self.config.fore_rsi {
+            render::sidebar_fore_rsi::next_optimistic_deadline()
+        } else {
+            None
+        };
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
             .chain(self.fore_rsi_stop_armed_until)
+            .chain(sidebar_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

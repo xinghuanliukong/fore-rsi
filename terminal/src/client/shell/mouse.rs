@@ -19,7 +19,7 @@ impl ClientShellState {
                 .snapshot
                 .as_deref()
                 .and_then(super::render::sidebar_fore_rsi::resumable_session_dir)
-                .map(str::to_owned)
+                .map(std::borrow::Cow::into_owned)
             {
                 if super::render::sidebar_fore_rsi::request_workflow_resume(&session_dir).is_err() {
                     self.set_endpoint_error(
@@ -44,7 +44,7 @@ impl ClientShellState {
                 .and_then(super::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_pause)
             {
-                let session_dir = ctrl.session_dir.to_owned();
+                let session_dir = ctrl.session_dir.into_owned();
                 if super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, false)
                     .is_err()
                 {
@@ -70,7 +70,7 @@ impl ClientShellState {
                 .and_then(super::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_finish)
             {
-                let session_dir = ctrl.session_dir.to_owned();
+                let session_dir = ctrl.session_dir.into_owned();
                 if super::render::sidebar_fore_rsi::arm_or_confirm_workflow_finish(&session_dir)
                     && super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, true)
                         .is_err()
@@ -81,6 +81,85 @@ impl ClientShellState {
                         } else {
                             "Cannot trigger task termination"
                         },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
+        if super::contains(self.hits.fore_rsi_alert_resume, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            let uses_view_req = self
+                .snapshot
+                .as_deref()
+                .is_some_and(super::render::sidebar_fore_rsi::global_alert_uses_view_request);
+            if uses_view_req {
+                if let Some((_, root_dir)) = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                    .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+                {
+                    if super::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(&root_dir)
+                        .is_err()
+                    {
+                        self.set_endpoint_error(
+                            if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                                "无法触发工作流恢复运行"
+                            } else {
+                                "Cannot trigger workflow resume"
+                            },
+                        );
+                    }
+                }
+            } else if let Some(session_dir) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::resumable_session_dir)
+                .map(std::borrow::Cow::into_owned)
+            {
+                if super::render::sidebar_fore_rsi::request_workflow_resume(&session_dir).is_err() {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法触发工作流恢复运行"
+                        } else {
+                            "Cannot trigger workflow resume"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
+        if super::contains(self.hits.sidebar_budget, point)
+            || super::contains(self.hits.fore_rsi_alert_budget, point)
+        {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some((pane_id, root_dir)) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+            {
+                if super::render::sidebar_fore_rsi::request_fore_rsi_open_budget(&root_dir).is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法打开账号与预算设置"
+                        } else {
+                            "Cannot open accounts & budgets dialog"
+                        },
+                    );
+                } else {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id,
+                        }),
+                        outcome,
                     );
                 }
             }
@@ -796,6 +875,9 @@ impl ClientShellState {
     /// Hit-test order determines which overlapping control receives the event;
     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+        if mouse.kind != MouseEventKind::Moved {
+            self.last_pane_hover = None;
+        }
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate
@@ -1008,11 +1090,21 @@ impl ClientShellState {
                 }
                 .unwrap_or_else(|| gesture.hit.clone());
                 let position = self.pane_mouse_position(&hit, mouse);
+                let skip_duplicate_cell_drag = matches!(mouse.kind, MouseEventKind::Drag(_))
+                    && matches!(position, ClientMousePosition::Cell { .. })
+                    && position == gesture.last_position
+                    && modifiers
+                        == gesture
+                            .last_event
+                            .modifiers
+                            .difference(gesture.stripped_modifiers);
                 if let Some(gesture) = self.pane_mouse_gesture.as_mut() {
                     gesture.last_event = mouse;
                     gesture.last_position = position;
                 }
-                self.push_pane_mouse_event(&hit, mouse, modifiers, outcome);
+                if !skip_duplicate_cell_drag {
+                    self.push_pane_mouse_event(&hit, mouse, modifiers, outcome);
+                }
                 if mouse.kind == MouseEventKind::Up(button) {
                     self.pane_mouse_gesture = None;
                 }
@@ -1044,7 +1136,7 @@ impl ClientShellState {
                         }
                     }
                     MouseEventKind::Moved if hit.mouse_reporting => {
-                        self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                        self.push_pane_hover_event(&hit, mouse, outcome);
                     }
                     MouseEventKind::ScrollUp
                     | MouseEventKind::ScrollDown
@@ -1052,8 +1144,14 @@ impl ClientShellState {
                     | MouseEventKind::ScrollRight => {
                         self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
                     }
-                    MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved => {}
+                    MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved => {
+                        if mouse.kind == MouseEventKind::Moved {
+                            self.last_pane_hover = None;
+                        }
+                    }
                 }
+            } else if mouse.kind == MouseEventKind::Moved {
+                self.last_pane_hover = None;
             }
             return;
         }
@@ -1242,7 +1340,7 @@ impl ClientShellState {
                     let now = std::time::Instant::now();
                     let should_send = *last_sent_offset != Some(offset)
                         && last_sent_at.is_none_or(|last| {
-                            now.duration_since(last) >= std::time::Duration::from_millis(33)
+                            now.duration_since(last) >= std::time::Duration::from_millis(12)
                         });
                     if should_send {
                         if let Some(ClientChromeDrag::PaneScrollbar {
@@ -1279,7 +1377,7 @@ impl ClientShellState {
                     let ratio = Self::pane_split_ratio(&hit, grab_offset, point);
                     let now = std::time::Instant::now();
                     let should_send = last_sent_at.is_none_or(|last| {
-                        now.duration_since(last) >= std::time::Duration::from_millis(33)
+                        now.duration_since(last) >= std::time::Duration::from_millis(12)
                     });
                     if let Some(ClientChromeDrag::PaneSplit {
                         last_sent_ratio,
@@ -1879,11 +1977,27 @@ impl ClientShellState {
             if copied && self.config.copy_on_select {
                 self.request_selection_copy(outcome, true);
                 self.selection = None;
-            } else if self
+            } else if let Some(sel_pane_id) = self
                 .selection
                 .as_ref()
-                .is_some_and(crate::selection::Selection::is_just_click)
+                .filter(|sel| sel.is_just_click())
+                .map(|sel| sel.pane_id.clone())
             {
+                if mouse.modifiers.is_empty() {
+                    if let Some(hit) = self
+                        .hits
+                        .panes
+                        .iter()
+                        .find(|hit| {
+                            hit.pane_id == sel_pane_id
+                                && !hit.mouse_reporting
+                                && super::contains(hit.inner_rect, point)
+                        })
+                        .cloned()
+                    {
+                        self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                    }
+                }
                 self.selection = None;
             }
             if copied {
@@ -2274,6 +2388,48 @@ impl ClientShellState {
                 if self.handle_endpoint_agent_click(point, outcome) {
                     return;
                 }
+                if let Some(toggle) = self
+                    .hits
+                    .fore_rsi_inner_toggles
+                    .iter()
+                    .find(|hit| super::contains(hit.rect, point))
+                    .cloned()
+                {
+                    super::render::sidebar_fore_rsi::toggle_inner_session_expanded(
+                        &mut self.collapsed_groups,
+                        &toggle.inner_session,
+                        toggle.default_open,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
+                if let Some(sw) = self
+                    .hits
+                    .fore_rsi_view_switches
+                    .iter()
+                    .find(|hit| super::contains(hit.rect, point))
+                    .cloned()
+                {
+                    if let Some(inner) = sw.inner_session.as_deref() {
+                        super::render::sidebar_fore_rsi::expand_inner_session(
+                            &mut self.collapsed_groups,
+                            inner,
+                            sw.default_open,
+                        );
+                    }
+                    let _ = super::render::sidebar_fore_rsi::request_fore_rsi_view_switch(
+                        &sw.root_session_dir,
+                        sw.inner_session.as_deref(),
+                    );
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id: sw.progress_pane_id,
+                        }),
+                        outcome,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
                 let agent_pane_id = self
                     .hits
                     .agents
@@ -2452,7 +2608,9 @@ impl ClientShellState {
                     .find(|hit| super::contains(hit.inner_rect, point) && hit.mouse_reporting)
                     .cloned()
                 {
-                    self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                    self.push_pane_hover_event(&hit, mouse, outcome);
+                } else {
+                    self.last_pane_hover = None;
                 }
             }
             MouseEventKind::ScrollUp
@@ -2520,6 +2678,31 @@ impl ClientShellState {
         } else {
             cell
         }
+    }
+
+    fn push_pane_hover_event(
+        &mut self,
+        hit: &PaneHit,
+        mouse: MouseEvent,
+        outcome: &mut ClientShellInput,
+    ) {
+        let position = self.pane_mouse_position(hit, mouse);
+        if let ClientMousePosition::Cell { column, row } = position {
+            let key = (
+                hit.popup,
+                hit.pane_id.clone(),
+                column,
+                row,
+                mouse.modifiers.bits(),
+            );
+            if self.last_pane_hover.as_ref() == Some(&key) {
+                return;
+            }
+            self.last_pane_hover = Some(key);
+        } else {
+            self.last_pane_hover = None;
+        }
+        self.push_pane_mouse_event(hit, mouse, mouse.modifiers, outcome);
     }
 
     pub(super) fn push_pane_mouse_event(

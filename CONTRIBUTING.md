@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # Contributing to ForeRSI
 
 English | [简体中文](CONTRIBUTING_zh.md)
@@ -18,15 +23,15 @@ Edits to Python modules under `src/forersi/` take effect immediately on `forersi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `SharedCache`, `BaseAgent`, `DefaultWorkflow`, `InferenceWorkflow`, `DefaultRsiWorkflow`, `preflight_workflow_directory`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `record_knowledge_entry`, `remove_knowledge_entry`, `register_agent_tool`, and configuration/state types). |
+| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `LeadCheckerCheckpoint`, `BaseCoordinatorAgent`, `SharedCache`, `BaseAgent`, `TaskDefaultWorkflow`, `TaskInferenceWorkflow`, `RsiDefaultWorkflow`, `ForersiMaintainWorkflow`, `SidecarCheckerWorkflow`, `SidecarWatchdogWorkflow`, `SidecarKnowledgeWorkflow`, `SubworkflowBinding`, `SubworkflowResult`, `SessionMonitor`, `SessionSnapshot`, `KnowledgeTreeDiff`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `register_agent_tool`, and configuration/state types). |
 | `src/forersi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
-| `src/forersi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
-| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives and discovery (`loader.py`: `forersi.workflows` entry points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets), plus `BaseWorkflow`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, and `trajectory_digest`. |
-| `src/forersi/task_workflows/` | Built-in Layer-1 task workflows: `default/` (`DefaultWorkflow`) and `inference/` (`InferenceWorkflow`). |
-| `src/forersi/rsi_workflows/` | Parallel built-in Layer-2 RSI workflows that supervise and refine task workflows: `default/` (`DefaultRsiWorkflow`, `--workflow rsi-default`). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/forersi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`), and `--ssh` incremental session streaming and local mirror management (`remote_responder.py`, `remote_mirror.py`, `remote_ssh.py`). |
+| `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives and discovery (`loader.py`: AST discovery of self-declared `workflow_name` classes, `forersi.workflows` entry points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets), plus `BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`, `SessionMonitor`, `KnowledgeTreeDiff`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase`. |
+| `src/forersi/workflows/` | Built-in workflows across four categories: `task/` (`TaskDefaultWorkflow`, `--workflow task-default`; `TaskInferenceWorkflow`, `--workflow task-inference`), `rsi/` (`RsiDefaultWorkflow`, `--workflow rsi-default`), `maintain/` (`ForersiMaintainWorkflow`, `--workflow forersi-maintain`, paired with `.agents/skills/forersi-maintain/SKILL.md`), and `sidecar/` (`SidecarCheckerWorkflow`, `--workflow sidecar-checker`; `SidecarWatchdogWorkflow`, `--workflow sidecar-watchdog`; `SidecarKnowledgeWorkflow`, `--workflow sidecar-knowledge`). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
 | `src/forersi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, cross-harness usage and pricing (`usage.py`, `usage_store.py`, `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host ([tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, baseline comparison tables, and Matplotlib progress charts. |
 | `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (exploration graph, agent team, overview, cost, message space, and knowledge tabs). |
+| `src/forersi/utils/` | Layered Jinja2 prompt rendering across workflow namespaces (`prompt_renderer.py`), atomic private file writes (`paths.py`), and cross-platform process utilities (`process.py`). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
 | `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `ci-cd`) and maintained task examples. |
 
@@ -50,7 +55,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile and lint Python sources (`python -I -m compileall -q src scripts terminal/scripts` and `ruff check`), and run `cargo fmt --check` plus cross-target `cargo clippy --tests` (`-D warnings`) across Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-gnu`) targets against `terminal/Cargo.toml` on any host OS.
+The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile, lint, type-check, and audit Python sources and repository documentation (`python -I -m compileall -q src scripts terminal/scripts`, `ruff check`, cross-platform `ty check` across macOS, Linux, and Windows targets, and `python -m forersi.workflows.maintain.craft_audit --strict`), and run `cargo fmt --check` plus cross-target `cargo clippy --tests` (`-D warnings`) across Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-gnu`) targets against `terminal/Cargo.toml` on any host OS.
 
 Verify the packaged wheel in an isolated clean-room environment (matching CI) and exercise any additional commands or workflows affected by your change:
 
@@ -97,16 +102,16 @@ docs/contributing-guide
 refactor/workflow-tool-bindings
 ```
 
-Use Conventional Commit-style pull request titles and commit messages in English:
+Use one or more bracket tags in pull request titles and commit messages in English (`[Tag] [Module]... Summary`, without parenthesized `type(scope):` prefixes):
 
 ```text
-feat(default-workflow): preserve metric-leading frontier checkouts
-fix(terminal): enable scrollback and scrollbar drag on dormant panes
-refactor(tui): align horizontal scrollbar hit boxes in Work progress
-docs: add pull request templates and contributor guidelines
+[Feat] [Workflows] [TUI] Add step-by-step forersi-maintain pipeline and quota modal
+[Feat] [Workflows] Preserve metric-leading frontier checkouts
+[Fix] [Terminal] Enable scrollback and scrollbar drag on dormant panes
+[Docs] Add pull request templates and contributor guidelines
 ```
 
-Common prefixes include `feat`, `fix`, `docs`, `refactor`, `perf`, `ci`, and `chore`. Describe the actual change instead of using vague messages such as `update` or `fix issues`.
+Combine one or more bracket tags for the change type (`[Feat]`, `[Fix]`, `[Docs]`, `[Refactor]`, `[Perf]`, `[CI]`, `[Chore]`) and every primary affected module (`[Workflows]`, `[Runtime]`, `[TUI]`, `[Terminal]`, `[CLI]`, `[Reporting]`). Describe the actual change instead of using vague messages such as `update` or `fix issues`.
 
 ## License
 
