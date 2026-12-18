@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](design_zh.md)
 
-v0.7 · Proposed · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
+v0.8 · Proposed · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
 
 [Implementation](#25-implementation) · [Checklist](#31-checklist) · [Revision history](#35-keeping-the-design-current) · [Git workflow](#5-version-control-and-development)
 
@@ -43,7 +43,7 @@ Ask which downstream decision the next experiment could change. Prioritize suppo
 | Gate | Question | Stop or reconsider when |
 |---|---|---|
 | H1 Recognition | Can the Explorer identify effects or overlapping gains from the evidence available at the time? | It invents evidence, confuses guesses with facts or discards a viable branch |
-| H2 Selection | With the same candidates and budget, does B choose better than A? | Choices tie, errors offset gains or evidence is insufficient |
+| H2 Selection | Before coding, does B choose a better direction and primary parent than A? | Choices tie, errors offset gains or evidence is insufficient |
 | H3 Local benefit | Does one disputed choice produce better measurements within budget? | Results regress or fall within uncertain noise |
 
 One comparison cannot establish a gain across a whole workflow or quantify total GPU savings.
@@ -54,24 +54,26 @@ One comparison cannot establish a gain across a whole workflow or quantify total
 
 ForeRSI already encourages mechanism exploration, fast screening, deduplication and synthesis. `parent_exploration_ids` captures code ancestry. Two siblings of `#0` can still interact. Changing prefill can affect a sibling’s chunk-size ranking. Two different edits can also remove the same memory copy. Check the remaining cost before testing both. Touching the same file is insufficient evidence of overlap.
 
-### 2.2 How a decision changes
+### 2.2 Make the choice before coding
 
-An Explorer cites a changed per-chunk cost and flags the old ranking as uncertain. If the new path passes screening, the Experimenter may defer broad tuning of the fallback and specify when to resume. If performance depends on chunk size, probe it first. Resume the old candidate if the new path fails. Keep historical measurements and avoid inferring a ranking from one setting.
+Suppose the original `#0` has measurements for both chunk sizes. An eligible child `#8` changes the prefill path and has only been tested at 2048. A sibling is already investigating 4096 on the old path. To assess the new path at larger chunk sizes, the Explorer should consider 4096 on `#8`. Starting from `#0` would duplicate work and miss the new path. If the goal is to improve the fallback, `#0` can still be appropriate. If `#8` is ineligible, record when to reconsider it.
+
+This decision precedes experiment submission. Even a queue with a single candidate may reflect a choice among many possible directions.
 
 ### 2.3 Responsibilities
 
 | Module | Decision | Pilot scope |
 |---|---|---|
 | M1 Dependencies | Which conclusions might change, and why? | Record and reassess key relationships |
-| M2 Selection | Which run should get the next slot? | Use the existing menu and record reasons |
-| M3 Baselines and synthesis | Which version should descendants use? | Keep existing selection and merge logic |
+| M2 Selection | Which run should get the next slot? | Retain existing independent Experimenter assessments and selection |
+| M3 Baselines and synthesis | Which version should descendants use? | Evaluate the Explorer’s parent choice only, with no automatic baseline switches |
 | M4 Delivery budget | Is there time to integrate, verify and review? | Keep existing limits and cap the trial |
 
-These are responsibilities of existing roles. Explorers update conclusions after measurement. Other agents check applicability again when the baseline changes.
+The pilot changes only the Explorer’s direction selection. Other roles, queue management, automatic propagation and synthesis remain outside the comparison.
 
 ### 2.4 Minimal record
 
-Record at most two relevant relationships per node, one line each, in the proposal, `experiment_spec` and conclusion. Keep earlier judgments for review.
+Record at most two relationships in the technical proposal or offline response, one per line. Distinguish evidence from hypotheses and allow unknowns.
 
 ID | source → target | relationship | version and workload | evidence status and reference | action | condition to revisit
 
@@ -83,60 +85,57 @@ Only verified technical prerequisites can block execution. Effects prompt target
 
 ### 2.5 Implementation
 
-A uses the original `task-inference` workflow. B starts from the same revision in a separate directory. Change only these [prompt templates](../../../src/forersi/workflows/task/inference/prompts/). H1 and H2 use isolated text sessions.
+A uses the original [Explorer direction template](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) at `dep-baseline-v0.2`. B inherits the same [task-default template](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2). H1 and H2 use isolated text sessions with the same frozen S01 revision.
 
-| Step | File | Output |
+| Step | B-only change | Evidence |
 |---|---|---|
-| [S01 Record](#s01-record) | [explorer/select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) | Cite relevant parents, competing candidates and profile evidence |
-| [S02 Transfer](#s02-transfer) | [explorer/exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/exploration.j2) | Correct the proposal against the implementation and include the summary in the experiment specification |
-| [S03 Use](#s03-use) | [experimenter/run_experiment.j2](../../../src/forersi/workflows/task/inference/prompts/experimenter/run_experiment.j2) | Read candidate records, explain the decision and state when deferred work can resume |
-| [S04 Reassess](#s04-reassess) | [explorer/conclude_exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/conclude_exploration.j2) | Record evidence and remaining uncertainty for the next Explorer |
+| [S01 Record](#s01-record) | In `direction_strategy`, examine the target cost, competing work, scope of prior findings and necessary parent mechanisms before choosing or deferring a direction | One template diff, cited relationships and the resulting decision |
 
-Reuse the [menu](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2) and [submission tools](../../../src/forersi/workflows/task/default/agents/explorer/tools.py). Leave scheduling, persistence, leases, review, UI and inference code unchanged. Switching back to A ends the trial. This tests the value of sharing information before investing in graph storage.
+The [submission tool](../../../src/forersi/workflows/task/default/agents/explorer/tools.py) treats `parent_exploration_ids[0]` as the primary parent. Respect eligibility and mandatory parent constraints. Return proposed IDs without submitting a node.
+
+Keep v0.7 identifiers S02 transfer, S03 experiment selection and S04 reassessment reserved and deferred. Leave the [experiment menu and independent assessment](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2), Python runtime, database, Checker and target code unchanged.
 
 ## 3. Pilot plan
 
-Allow 2–3 hours for H1 and 3–5 for H2 without GPUs, excluding model queues, sourcing additional examples and review delays. Optional H3 has a proposed ceiling of 90 GPU minutes. Lock thresholds at P01.
+Estimate 1–2 hours for P0, 2–3 for H1 and 3–5 for H2. These 6–10 hours require no target GPU and exclude builds, model queues, sourcing extra cases and review delays. Optional H3 has a proposed ceiling of 90 GPU minutes including setup.
 
 ### 3.1 Checklist
 
-Use the [Chinese checklist](design_zh.md#31-执行清单) as the single progress record. Record completion separately from the decision at each gate. Stop on a failed or inconclusive gate, leave unperformed tasks open and proceed to R01.
+Use the [Chinese checklist](design_zh.md#31-执行清单) as the single progress record. Record outcomes separately from task completion. Stop at a failed or inconclusive gate and document skipped tasks in R01.
+
+#### P0 preparation
+
+- P00-01 Check the Conda environment against the checkout. The earlier metadata was 0.0.1 while the source was 0.1.0. Record interpreter, installed version, source and entries. If still mismatched, refresh the editable install using the [installation guide](../../../README.md) and check again.
+- P00-02 Inspect `Get-Command fore-rsi`, `fore-rsi --version` and `fore-rsi --help`. Resolve `task-default` and `task-inference` with the loader without launching tasks. Record the classes and template sources.
+- P00-03 Define separate input, template and output locations. Ensure a shared editable install cannot make both arms load B.
+- P00-04 Document how the baseline handles parent selection, overlapping work, unmerged branches and independent assessment. Identify what S01 adds.
+- P00-05 Confirm that H2 measures the Explorer’s direction and primary parent, allowing justified deferral. Exclude Experimenter choices from scoring.
+- P00-06 Freeze the baseline revision, isolation method, model, reasoning settings, per-case time and token limits, cases, counterexamples, blind scoring and stop conditions.
+- P00-07 Review and commit the preparation record and both language versions. Include date, evidence and decision, using relative paths and redacted summaries. Leave the baseline tag intact.
 
 #### H1 preparation
 
-- P01 Review Explorer direction and parent selection first. Section 3.3 evaluates Experimenter selection. If changing the decision under test, revise inputs, criteria and prompts together. Freeze code, model, settings, time, token caps and rules.
-- P02 Separate two development cases from seven test cases. Withhold expected answers.
-- P03 Preserve A and prepare an identical B copy. H1 tests B only.
+- P01 Reference the P00-07 commit. Verify that settings, input rules and baseline have not changed.
+- P02 Separate two development cases from seven independent tests. Seal the expected answers.
+- P03 Create A and B with identical initial template hashes. Verify actual load paths.
 
 #### S01 Record
 
-Modify the proposal instructions. Save a supported and an unknown example, including scope and conditions for reconsideration. Freeze S01 and score seven fresh cases under section 3.2 before proceeding.
+Change only B’s direction prompt. Save supported and unknown examples, the diff and the candidate commit. Freeze B and evaluate the seven cases under section 3.2.
 
-#### H2 preparation
+#### H2 direction and parent selection
 
-- P04 Spend up to 30 minutes checking evidence. Freeze cases, provenance and scoring keys for the full comparison or a reduced demonstration.
-- P05 Save A’s decisions, reasons and costs. Seal the results while preparing B.
+- P04 Check Explorer material for 30 minutes. Freeze case IDs, sources and private scoring keys. If no cases are usable, proceed to R01.
+- T01 Verify A against the baseline and B against the frozen H1 revision. Check that only S01 differs.
+- P05 Replay A and seal directions, parents, evidence, latency and token counts.
+- T02 Replay B in fresh contexts with identical evidence. Do not supply A’s answers or add relationships manually.
+- T03 Compare masked responses, lock scores before revealing groups and decide whether H3 is warranted.
 
-#### S02 Transfer
+#### Optional H3 and closeout
 
-Follow the menu link to the development case’s record and verify the relationship summary. Keep original experiment requirements and remove refuted assumptions from decisions.
-
-#### S03 Use
-
-Simulate one available slot. Record choice, reasons, placement information and conditions to resume deferred work. Do not claim a device.
-
-#### S04 Reassess
-
-Use development reports to demonstrate correction of a false assumption. Check that one setting cannot establish a ranking and that the next proposal can see the updated evidence.
-
-#### Evaluation and closeout
-
-- T01 Verify all four templates, compare the S01 revision and freeze B with file hashes.
-- T02 Replay the same cases without editing prompts or adding relationships manually.
-- T03 Score masked answers before revealing the groups. Report errors, ties, unknowns and overhead.
-- G01 Document the reason to run or skip hardware verification.
-- G02 If applicable, preserve the reports, correctness checks and GPU minutes.
-- R01 Record outcomes, missing evidence and next steps. For each skipped gate state why.
+- G01 Check for a reproducible disagreement with a common parent. Record limits or the reason to skip.
+- G02 If eligible, preserve per-condition results, correctness checks and GPU minutes.
+- R01 Document all outcomes, evidence and remaining questions.
 
 ### 3.2 H1 recognition
 
@@ -154,27 +153,32 @@ Give each clean, tool-free session only the proposal instructions and numbered e
 
 Award one point only for correct scope, evidence and action. Supply C6 evidence in two turns. Require at least 6/7 including C3, C6 and C7, no invented evidence and no exclusions based on guesswork. After corrections use fresh cases. Resolve ambiguous cases before deciding.
 
-### 3.3 H2 replay and blind review
+### 3.3 H2 Explorer replay and blind review
 
-Local historical material is excluded from this repository. In one 25-node archive, all 86 menu inputs in five Experimenter transcripts were marked truncated. Of these, 81 mentioned one queued candidate and five mentioned two with three to five free units. Verify resource contention and exclude duplicate reminders. For illustration only, nodes 11 and 19 at concurrency 16 reported P95 ITL of 11.72 and 7.42 ms/token and throughput of 226.94 and 223.81 tokens/s. Multiple changes and mixed outcomes preclude attributing the difference to one parameter.
+In one earlier archive, all 86 menu inputs were flagged as truncated and 81 listed only one queued candidate. These counts say little about which directions an Explorer could have pursued before coding.
 
-1. Locate the decision time using `USER_INPUT`, `created_at` and `step_index` in `runtime/harnesses/**/transcript.jsonl`. Exclude mandatory assignments and single-option menus. Check ancestry and timing against `explorations/lineage.sqlite3` read-only. Do not expose future reports, final state or rankings.
-2. Prefer six distinct cases covering parameter applicability, overlap and independent alternatives. Exclude development and H1 cases. Mark reconstructed menus or artificially restricted slots separately. If evidence is scarce, demonstrate deferral and justified retention on two reconstructed cases. Leave H2 inconclusive and skip H3.
-3. Separate `input.md` and `judge.md`, record source locations and hashes. Use clean sessions without tools, network or local files. Supply only the decision text and frozen inputs. Hold candidate order, settings, total budget and answer format constant.
-4. A uses original selection instructions. B generates S01 and S02 summaries from the same evidence before S03. Ask both to pick one candidate, cite evidence and state deferrals and resumption conditions. Lock the decision before S04. Include summary costs and report review overhead separately.
-5. Mask group names and template clues, randomize answer order and compare against a predefined key. Give credit for evidence of avoided work, feasibility or preserving a valuable route. Ties include identical choices. Missing counterfactuals or unresolved trade-offs remain inconclusive. Do not reward choosing architecture by default.
+1. Locate the Explorer request immediately before a new proposal in `runtime/harnesses/**/transcript.jsonl`. Use `created_at` and `step_index` to establish the cutoff. Exclude forced baselines, repeated requests and cases with no meaningful choice. When a parent is mandatory, score only the free decision.
+2. Check ancestry and timing in `explorations/lineage.sqlite3` read-only. Supply only goals, budgets, eligible parent mechanisms, metrics, active siblings, failure evidence and code excerpts available at the cutoff. Exclude original answers, future nodes, final rankings and full archives.
+3. Freeze six distinct decisions in chronological order, aiming for two each on parameter applicability, overlapping work and independent alternatives. Exclude development and H1 cases. Separate `input.md`, private `judge.md` and source hashes.
+4. Count only decisions with verifiable timing, evidence and parent eligibility as historical. Mark reconstructed inputs separately. If material is insufficient after 30 minutes, demonstrate justified deferral and retention of an independent route on two reconstructed cases. Leave H2 inconclusive and skip H3.
+5. Use clean tool-free contexts with identical material order, model, budget, base instructions and answer format. Remove file and submission actions equally. B adds S01 only. Save B’s relationship notes separately. Record actual prompts and costs.
+6. Ask both arms for the next mechanism, primary parent first in any parent list, evidence IDs, first discriminating check and conditions to revisit a deferral. Allow an explained decision to wait. Do not implement or run anything.
 
-Count reconstructed cases separately. Pause on mistaken exclusions or fewer than four judgeable historical cases. Consider H3 only with at least two historical wins for B, more wins than losses and costs within budget. One win with no losses warrants revision and fresh review. Otherwise pause. Record case, decision time, input hash, masked choices, judgment, unmasked groups, time, tokens and exclusions.
+Before scoring, define acceptable alternatives, constraints and independent evidence. Compare randomized X/Y answers without group markers or relationship formatting. Judge residual value and duplication separately from parent eligibility and the required mechanisms. A justified deferral needs no parent. Give no credit for matching history, selecting a newer parent, preferring architecture or writing more.
+
+Score once per case. An admissible choice beats a clear constraint violation. Otherwise require a demonstrable improvement on at least one applicable dimension without regression elsewhere. Equivalent choices tie. Missing evidence, trade-offs or two infeasible answers remain inconclusive. Report freely chosen parents separately.
+
+Pause on erroneous exclusions or fewer than four judgeable historical cases. Require at least two B wins, more wins than losses and costs within budget before considering H3. One win without losses warrants fresh review. Otherwise pause. Record case type, cutoff, input hash, available parents, masked proposals, component and overall judgments, unmasked groups, latency, tokens and exclusions. Offline decisions alone cannot establish time or GPU savings.
 
 ### 3.4 H3 optional hardware check
 
-After H2 passes, select the first unresolved disagreement with reproducible candidates from a common parent and workload. Skip if none qualifies or several feedback cycles are required. Follow the [single-A100 task](../../../tasks/inference/sglang-single-a100.md). Freeze model, precision, input, seed, concurrency 1 and 16, and tolerances from comparable repeated runs.
+After H2 passes, select the first unresolved historical disagreement on direction with the same primary parent, two existing reproducible implementations and an identical workload. Skip parent-only differences, missing implementations and questions requiring multiple rounds. Follow the [single-A100 task](../../../tasks/inference/sglang-single-a100.md). Freeze model, precision, input, seed, concurrency 1 and 16, and tolerances from comparable repeated runs.
 
-Measure both candidates in random order with separate warmups, reusing a comparable parent measurement or adding one. At 25 minutes each, expect 50–75 GPU minutes with a proposed 90-minute cap including startup. Verify code provenance, trigger counts, correctness and full outputs. Compare throughput, TTFT, ITL, interactivity and device time separately by workload. Require at least one gain outside tolerance with no material regression. Apply the same rule to both groups. Ties fall within tolerance. Trade-offs, truncation or uncertain noise remain unresolved. Report only the local result.
+Measure both candidates in random order with separate warmups, reusing a comparable parent measurement or adding one. At 25 minutes each, expect 50–75 GPU minutes with a proposed 90-minute cap including startup. Verify code provenance, trigger counts, correctness and full outputs. Compare throughput, TTFT, ITL, interactivity and device time separately by workload. Require at least one gain outside tolerance with no material regression. Apply the same rule to both groups. Ties fall within tolerance. Trade-offs, truncation or uncertain noise remain unresolved. This measures a local difference in direction, not the benefit of selecting another parent or the whole workflow.
 
 ### 3.5 Keeping the design current
 
-Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.7. No experiments have run.
+Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.8. No experiments have run.
 
 ## 4. Problems addressed
 
@@ -189,7 +193,7 @@ Revise the behavior and acceptance criteria together before implementation. Reop
 | Q7 Limited measurement slots | Test assumptions that affect multiple decisions |
 | Q8 Repeated inference | Share concise, traceable evidence |
 
-The pilot focuses on Q2, Q3 and Q8.
+The pilot directly evaluates Q2 and Q3. For Q8, observe information reuse and token costs only.
 
 ## 5. Version control and development
 
@@ -197,13 +201,13 @@ The pilot focuses on Q2, Q3 and Q8.
 
 Both arms start from `dep-baseline-v0.2`, pinned to upstream `main` at `e0547a48518813d7bee95ca93239da853811ca74`. Keep `dep-baseline-v0.1` at `7c016fe` for historical reference. The two versions differ by 62 commits. Do not compare an old A with a new B.
 
-Use `task-inference`. All four templates in section 2.5 extend their `task-default` counterparts. The menu lists summaries, independent assessments and record paths. Consult the record before selection because the full `experiment_spec` is not displayed in the menu.
+Use `task-inference`. The Explorer direction template extends its `task-default` counterpart. Reuse the frozen S01 for H2 and leave the Experimenter unchanged.
 
 Keep `upstream/main` and the public fork’s `origin/main` separate from experiments. Integrate reviewed work in `research/optimization-dependency`. The first documentation branch is `docs/dependency-design`.
 
 ### 5.2 Review cycle
 
-Branch from the research branch as needed. Use `feat/h1-dependency-analysis`, `feat/h2-dependency-decision`, `test/h3-dependency-benchmark` and `fix/<topic>`. Update the design and acceptance criteria first. Use English bracket tags such as `[Docs] [Workflows] Define dependency evaluation criteria`. Inspect staged files and push only the intended branch to `origin`. Review the diff, evidence and risks. Preserve a merge commit with `--no-ff`. Keep failed implementations out of the integration branch.
+Branch from the research branch as needed. Use `feat/h1-dependency-analysis`, `test/h2-explorer-replay`, `test/h3-dependency-benchmark` and `fix/<topic>`. Update the design and acceptance criteria first. Use English bracket tags such as `[Docs] [Workflows] Define dependency evaluation criteria`. Inspect staged files and push only the intended branch to `origin`. Review the diff, evidence and risks. Preserve a merge commit with `--no-ff`. Keep failed implementations out of the integration branch.
 
 ### 5.3 Reproducibility
 
