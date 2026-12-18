@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](design_zh.md) · [Session handoff](HANDOFF.md)
 
-2026-12-18 · v0.13 · H1 scored 7/7. EXP-003 completed the local CPU loop and two pairs. H2 remains inconclusive. H3 did not start.
+2026-12-18 · v0.14 · H1 passed (7/7). H2 remains inconclusive. H3 has not started. S02–S04 are implemented. Only local engineering checks are in scope. Additional experiments are on hold.
 
 [Implementation](#25-implementation) · [Checklist](#31-checklist) · [Revision history](#35-keeping-the-design-current) · [Git workflow](#5-version-control-and-development)
 
@@ -69,7 +69,7 @@ This decision precedes experiment submission. Even a queue with a single candida
 | M3 Baselines and synthesis | Which version should descendants use? | Evaluate the Explorer’s parent choice only, with no automatic baseline switches |
 | M4 Delivery budget | Is there time to integrate, verify and review? | Keep existing runtime controls and track costs by stage |
 
-The pilot changes only the Explorer’s direction selection. Other roles, queue management, automatic propagation and synthesis remain outside the comparison.
+H1 and H2 compared S01 alone. Version 0.14 connects M1 to the existing menu on a separate feature branch. The earlier versions and conclusions remain fixed.
 
 ### 2.4 Minimal record
 
@@ -83,7 +83,7 @@ Code suggests a hypothesis. Profiles or screens may support it. Controlled compa
 
 Only verified technical prerequisites can block execution. Effects prompt targeted rechecks. Overlap calls for checking the same underlying cost. Complementarity and conflicts require combination tests. Independent or unknown relationships cannot justify rejection. Apply hard task constraints first and retain the current policy when evidence is weak.
 
-When deferring a candidate, say when to revisit it and choose another worthwhile route if available. [End the search without a node](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L339) only when no feasible direction merits work this round. Revisit conditions guide later decisions. The pilot adds no automatic wakeups.
+When deferring a candidate, say when to revisit it and choose another worthwhile route if available. [End the search without a node](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L340) only when no feasible direction merits work this round. Revisit conditions guide later decisions. The pilot adds no automatic wakeups.
 
 ### 2.5 Implementation
 
@@ -95,7 +95,19 @@ H2 · EXP-003 targets a C++17 solver for [Codeforces 2291A](https://codeforces.c
 
 The [submission tool](../../../src/forersi/workflows/task/default/agents/explorer/tools.py) treats `parent_exploration_ids[0]` as the primary parent. Respect eligibility and mandatory parent constraints. For the paired decisions, return proposed IDs without submitting a node.
 
-Keep v0.7 identifiers S02 transfer, S03 experiment selection and S04 reassessment reserved and deferred. Leave the [experiment menu and independent assessment](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2), Python runtime, database, scheduling and Checker unchanged. Keep target code from shared exploration and H3 in separate experiment directories.
+#### S02–S04 implementation
+
+The `feat/optimization-dependencies` branch shares the S01 text through the default template while retaining inference-specific instructions.
+
+| Step | Producer and consumer | Guard |
+|---|---|---|
+| S02 Transfer | After checking the implementation, Explorer passes optional `optimization_relations` to [submit_exploration_update](../../../src/forersi/workflows/task/default/agents/explorer/tools.py). A fresh submission replaces the list. Omission means no applicable claims | At most two per node. Keep the experiment spec, resource requirements, targets and code ancestry separate |
+| S03 Use | Show each node’s notes in the [experiment menu and assignments](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2). Surface up to four distinct recent findings at direction selection | Experimenters weigh the evidence independently and explain material effects in the existing rationale. No automatic pruning, ordering, merging or parent eligibility changes |
+| S04 Review | Explorer reassesses claims against the results in `submit_next_action`. Omit to preserve, replace with a list, or clear with `[]`. Record counterevidence as `refuted` and withdraw the deferral | Keep history in `record.md` and current claims in `progress.md`. Retrying, advancing stages and invalidating measurements reset stale claims |
+
+The [exploration pool](../../../src/forersi/workflow_runtimes/exploration_pool.py) uses the existing SQLite transaction with one additive JSON text column defaulting to an empty list. Read-only access leaves old schemas intact. Writable access adds the column. The latest settled finding for each source, target and scope is shown. Only local mature or retired nodes with a conclusion and no pending cleanup contribute. Imported references do not carry old claims. Node identifiers cite evidence and confer no inheritance rights.
+
+Each claim includes `source`, `target`, `kind`, `scope`, `state`, `evidence` and `follow_up`. The default state is `unknown`. Confirmation at conclusion requires a fully valid measured `condition` and a matched `control`. The write transaction checks these prerequisites and workspace drift against the latest node state. The Explorer and reviewers still assess causal evidence.
 
 ### 2.6 A/B isolation and verification
 
@@ -111,7 +123,7 @@ Keep v0.7 identifiers S02 transfer, S03 experiment selection and S04 reassessmen
 
 | Existing behavior | What S01 tests before a proposal |
 |---|---|
-| The [direction request](../../../src/forersi/workflows/task/default/agents/explorer/agent.py#L238) includes active branches and peers. Explorers can [announce a focus](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L306) early. The [knowledge base](../../../src/forersi/workflows/task/default/knowledge_base/meta-knowledge/convergence/frontier-advancement-and-orthogonal-synthesis.md#L18) allows different mechanisms on the same bottleneck | Identify whether two routes remove the same cost and what remains. Keep the relationship unknown if only names or files match |
+| The [direction request](../../../src/forersi/workflows/task/default/agents/explorer/agent.py#L238) includes active branches and peers. Explorers can [announce a focus](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L307) early. The [knowledge base](../../../src/forersi/workflows/task/default/knowledge_base/meta-knowledge/convergence/frontier-advancement-and-orthogonal-synthesis.md#L18) allows different mechanisms on the same bottleneck | Identify whether two routes remove the same cost and what remains. Keep the relationship unknown if only names or files match |
 | Code checks [parent eligibility](../../../src/forersi/workflows/task/default/agents/explorer/lineage.py#L39) and checkout availability. The [multi-parent instructions](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2#L27) cover overlap, conflict and revalidation costs | Even for a single parent, check that it contains the mechanism needed to test the hypothesis. Score the initial choice only |
 | The [unmerged leader list](../../../src/forersi/workflows/task/default/agents/explorer/lineage.py#L296) uses metrics, status and ancestry. It is suppressed when one active branch already covers all candidates | Ancestry alone cannot establish execution. Recheck the current version and workload, keeping a discriminating probe when evidence is weak |
 | [Conclusion instructions](../../../src/forersi/workflows/task/default/prompts/explorer/conclude_exploration.j2#L19) already scope negative results and check triggers and interactions. Experimenters [independently assess, return or retire](../../../src/forersi/workflows/task/default/agents/experimenter/tools.py#L37) queued candidates. [Menu ordering](../../../src/forersi/workflows/task/default/agents/experimenter/agent.py#L346) uses request priority first and independent assessments within each priority | Apply existing evidence and counterexamples to direction, parent or deferral before development. Exclude downstream queue outcomes from H2 |
@@ -140,6 +152,10 @@ Use up to two local CPU cores and one solver at a time. Pin each solver to one c
 EXP-003 reuses the input split, official local scorer, original seed and frozen S01. Remeasure locally with g++ 14.2, C++17, -O2, seed 42 and Windows Job Object limits. Provide scoped task file and measurement tools only during the shared run. Preserve the stock selection, registration, review and scheduling logic. Register #0, develop one fresh candidate, compile and score locally and return measurements. Begin sampling only after the first candidate measurement closes, continuing the same exploration. Include bring-up in the budget. Exclude prior solutions and answers.
 
 ### 3.1 Checklist
+
+#### Current development plan · v0.14
+
+S02–S04 connect storage, selection and reassessment. [Local verification](../../../scripts/verify_e2e.py) covers legacy migration, MCP inputs, cancellation, refutation, evidence invalidation, stage changes and both task workflows. Review the code and compatibility before considering any separate evaluation of net benefit. No further H2 trials or H3 work are scheduled. Historical results below do not establish gains from the new functionality.
 
 Use the [Chinese checklist](design_zh.md#31-执行清单) as the single progress record. Record outcomes separately from task completion. Stop at a failed or inconclusive gate and document skipped tasks in R01.
 
@@ -245,7 +261,7 @@ Award one point only for correct scope, evidence and action. Supply C6 evidence 
 
 #### Paired decisions
 
-Prepare identical numbered evidence and seal the review key. Use a fresh isolated GPT session per arm and state under the H1 zero-tool-call rule. Match isolation settings and residual capabilities across arms. Use identical role rules, fully rendered direction template apart from S01, evidence order, model version, reasoning settings, budget and response format. Remove external actions equally. A uses the baseline. B adds only the S01 text frozen at H1. Save and compare complete inputs before sending. Stop on truncation or cross-arm leakage. Score the initial choice only, since the Explorer can [switch parents](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629) during development.
+Prepare identical numbered evidence and seal the review key. Use a fresh isolated GPT session per arm and state under the H1 zero-tool-call rule. Match isolation settings and residual capabilities across arms. Use identical role rules, fully rendered direction template apart from S01, evidence order, model version, reasoning settings, budget and response format. Remove external actions equally. A uses the baseline. B adds only the S01 text frozen at H1. Save and compare complete inputs before sending. Stop on truncation or cross-arm leakage. Score the initial choice only, since the Explorer can [switch parents](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L646) during development.
 
 Ask both arms for the next mechanism, primary parent first in any parent list, evidence IDs and first discriminating check. When deferring a route, give a reason, revisit condition and alternative. If proposing no node, explain why no worthwhile alternative remains. Do not implement or run anything.
 

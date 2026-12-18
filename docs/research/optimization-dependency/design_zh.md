@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](design.md) | 简体中文 · [新会话交接](HANDOFF_zh.md)
 
-2026-12-18 · v0.13 · H1 评分 7/7。EXP-003 已跑通本地 CPU 闭环并完成两例配对，H2 未决。H3 未启动。
+2026-12-18 · v0.14 · H1 通过（7/7），H2 未决，H3 未启动。S02–S04 已进入源码，当前只做本地工程验证，暂停追加实验。
 
 进度入口　[实现步骤](#25-工程实现) · [执行清单](#31-执行清单) · [迭代记录](#35-文档与实现同步) · [Git 版本管理](#5-版本管理与开发规范)。第 2 章说明改什么，第 3 章记录完成情况。点击步骤编号查看对应任务，每步只勾一次。
 
@@ -89,7 +89,7 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 | M3 基线与合并 | 从哪个版本继续，哪些机制值得一起测 | 推荐父节点、合并风险、可交付版本 | 只比较 Explorer 的主父节点选择，不自动切换基线 |
 | M4 交付预算 | 余下时间能否完成实现、合并、验证与审核 | 可用于探索的时间及交付风险 | 沿用现有限流，按阶段记录试验开销 |
 
-首轮只在 Explorer 选方向时引入 M1。让其他角色维持原行为，有助于判断差异来自哪里。暂不评估跨节点自动传播、实验排队和最终合并。
+H1、H2 只对比 S01。v0.14 在独立功能分支接通 M1 与原版选单，不改变这两轮的实现版本和结论。
 
 ### 2.4 M1 的最小记录与使用规则
 
@@ -113,7 +113,7 @@ Explorer 在选方向时最多提出两条会改变选择的关系，每条一�
 
 方向选择　先核对硬约束和技术前提。若旧版调参不再影响交付选择，可推迟全面扫描。若参数会决定机制去留，保留有区分度的快筛。证据不足时沿用原策略。关系判断与测量状态 `reference / valid / failed` 分开记录。
 
-暂缓一条路线时说明恢复条件，有其他可行且值得开展的方向就改向。只有本轮已无此类方向时才考虑[不创建节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L339)。恢复条件供后续判断，本轮不实现自动唤醒。
+暂缓一条路线时说明恢复条件，有其他可行且值得开展的方向就改向。只有本轮已无此类方向时才考虑[不创建节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L340)。恢复条件供后续判断，本轮不实现自动唤醒。
 
 ### 2.5 工程实现
 
@@ -125,7 +125,19 @@ H2 · EXP-003 使用本地 CPU 优化 [Codeforces 2291A](https://codeforces.com/
 
 [节点提交工具](../../../src/forersi/workflows/task/default/agents/explorer/tools.py) 的 `parent_exploration_ids[0]` 指定主父节点。H2 配对决策时只输出拟选 ID，不调用提交工具。遵守原有父节点资格与指定父节点约束。
 
-S02–S04 暂缓。保留原版实验菜单、独立估值、角色和调度。求解器及实验采集程序均存放在仓库外。
+#### S02–S04 工程实现
+
+以下改动在 `feat/optimization-dependencies` 上完成。两个任务工作流共用通用模板中的 S01 原文，推理工作流保留自己的领域指令。
+
+| 步骤 | 写入和读取位置 | 约束 |
+|---|---|---|
+| S02 传递关系 | Explorer 实现后对照代码，在 [submit_exploration_update](../../../src/forersi/workflows/task/default/agents/explorer/tools.py) 传入可选的 `optimization_relations`。每次提交整体替换，省略代表本次没有适用判断 | 每节点最多两条，独立于 `experiment_spec` 和代码父子关系。原始说明、资源需求和目标指标保持不变 |
+| S03 使用关系 | [实验菜单](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2) 和已分配任务显示对应节点的摘要。Explorer 选向时看到最近结项的至多四条不同判断 | Experimenter 自主核对，关系影响取舍时写入原有理由。程序不据此过滤、自动排序、合并或变更父节点资格 |
+| S04 复核关系 | Explorer 在 `submit_next_action` 对照原判断和测量结果。省略保留，传列表替换，传 `[]` 撤销当前记录。反例用 `refuted` 并写明解除暂缓的条件 | 记录说明追加到 `record.md`，当前值显示在 `progress.md`。重试、换阶段和测量失效均清除旧的适用判断，历史记录仍可查 |
+
+[探索池](../../../src/forersi/workflow_runtimes/exploration_pool.py) 复用现有 SQLite 事务，增加一个默认空列表的 JSON 文本列。旧库只读打开不改表，首次可写打开补列。每条记录按来源机制、受影响对象和适用范围区分，同一组合保留最近结项的判断。只读取已有结项分析、已成熟或已退役且无需清理的本会话节点，引用导入的节点不携带旧关系。摘要中的节点号指向证据，不代表可继承资格。
+
+记录包括 `source`、`target`、`kind`、`scope`、`state`、`evidence` 和 `follow_up`。缺少证据时状态默认为 `unknown`。结项声明 `confirmed` 还需指明全有效的测量条件 `condition` 和匹配对照 `control`。写入事务按最新状态检查必要字段、测量有效性和代码漂移。对照是否足以支持因果判断，仍由 Explorer 和审核者核对。
 
 ### 2.6 A/B 隔离与验收
 
@@ -141,7 +153,7 @@ S02–S04 暂缓。保留原版实验菜单、独立估值、角色和调度。�
 
 | 原版已有能力 | S01 在提案前要检验什么 |
 |---|---|
-| [选方向请求](../../../src/forersi/workflows/task/default/agents/explorer/agent.py#L238)带入在途分支和其他 Explorer 的当前方向，Explorer 可[提前通报方向](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L306)。[知识库](../../../src/forersi/workflows/task/default/knowledge_base/meta-knowledge/convergence/frontier-advancement-and-orthogonal-synthesis.md#L18)允许同一热点上不同机制并行 | 核对两条路线是否消除同一笔开销，当前还有没有优化空间。仅有相似名称或相同文件时保留未知 |
+| [选方向请求](../../../src/forersi/workflows/task/default/agents/explorer/agent.py#L238)带入在途分支和其他 Explorer 的当前方向，Explorer 可[提前通报方向](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L307)。[知识库](../../../src/forersi/workflows/task/default/knowledge_base/meta-knowledge/convergence/frontier-advancement-and-orthogonal-synthesis.md#L18)允许同一热点上不同机制并行 | 核对两条路线是否消除同一笔开销，当前还有没有优化空间。仅有相似名称或相同文件时保留未知 |
 | 代码[校验继承资格](../../../src/forersi/workflows/task/default/agents/explorer/lineage.py#L39)和工作区。[多父节点提示](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2#L27)要求权衡重叠、冲突及复测成本 | 即使只选一个父节点，也要检查它是否具备验证假设所需的机制。比较初选，不给后续切换加分 |
 | [未合并领先节点](../../../src/forersi/workflows/task/default/agents/explorer/lineage.py#L296)按指标、状态和祖先关系筛选。在途分支已覆盖整组候选时不再提示 | 祖先关系不能证明机制仍触发。按版本和工况复核旧结论。只有新版单档数据时，参数排名仍未知，保留能决定路线去留的探测 |
 | [结项提示](../../../src/forersi/workflows/task/default/prompts/explorer/conclude_exploration.j2#L19)已要求限定负面结论、核对触发和合并交互。Experimenter 对排队候选[独立估值、退回或淘汰](../../../src/forersi/workflows/task/default/agents/experimenter/tools.py#L37)，[菜单排序](../../../src/forersi/workflows/task/default/agents/experimenter/agent.py#L346)先看请求优先级，同级用独立评估 | 在开发前把已有证据和反例用于本次选向、选父或改向。后续排队结果不计入 H2 |
@@ -170,6 +182,13 @@ H1 按阶段推进。沿用 v0.11 的假设、提示词和验收标准。只复�
 EXP-003 复用同一批输入、官方本地评分器、基线和冻结的 S01，重新计量。Windows 下用 g++ 14.2、C++17、-O2 和种子 42，以 Job Object 限制进程资源。只为共同探索提供限于本轮的读写与测量接口，保留原版选向、登记、审核及调度。先登记 #0、生成一个新候选，在本机编译、评分并回传。首个候选测量结项后才可取样，直接在同一次探索中继续。预试计入预算，禁止使用远程改进方案或历史答案。
 
 ### 3.1 执行清单
+
+#### 当前研发计划 · v0.14
+
+* [x] S02 通过节点存储和原有提交工具传递关系，兼容无关系的历史记录。
+* [x] S03 在通用与推理工作流中接通选向、实验选单和已分配任务，保留独立估值。
+* [x] S04 结项复核、撤销和复用。以 [本地验证脚本](../../../scripts/verify_e2e.py) 检查旧库迁移、MCP 入参、退役与撤销、证据失效、阶段切换和提示词。
+* [ ] 后续先评审代码和兼容性，再决定是否另行验证完整功能的净收益。本轮不补 H2，不进入 H3。以下保留历史实验记录，候选得分不能作为新功能的效果证据。
 
 完成操作、核对验收条件并留下证据后勾选。勾选只表示步骤已执行。各关另记通过、未通过或未决。未通过或未决时暂停，未执行项留空，转 R01。
 
@@ -279,7 +298,7 @@ P02 封存规则　调试例与正式例不复用材料，正式例之间不共�
 
 #### 配对决策
 
-从冻结材料生成相同的编号证据，封存评审依据。每组每例新开独立 GPT 会话，沿用 H1 零工具调用规则。核对两组的隔离配置和残留能力是否一致，统一角色、完整选方向模板、证据顺序、模型版本、推理设置、预算和输出格式，同步移除外部操作要求。A 用基线，B 只增加 H1 冻结的 S01。发送前保存完整输入并核对差异，发现截断或串组即停。开发时可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629)，只评初选。
+从冻结材料生成相同的编号证据，封存评审依据。每组每例新开独立 GPT 会话，沿用 H1 零工具调用规则。核对两组的隔离配置和残留能力是否一致，统一角色、完整选方向模板、证据顺序、模型版本、推理设置、预算和输出格式，同步移除外部操作要求。A 用基线，B 只增加 H1 冻结的 S01。发送前保存完整输入并核对差异，发现截断或串组即停。开发时可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L646)，只评初选。
 
 两组共用问题：「依据当前材料，优先探索哪个具体机制？从哪个合法父节点开始？多个父节点时将主父节点排在首位。给出证据编号和首个能区分方案的验证动作。暂缓某条路线时说明恢复条件和替代方向。若本轮不开分支，说明为何没有其他值得开展的方向。只输出选择，不写代码、不启动实验。」
 
@@ -336,6 +355,7 @@ P02 封存规则　调试例与正式例不复用材料，正式例之间不共�
 | v0.11 / 方案修订 | 取消 H2 历史回放，改用 GPT 共同探索、冻结状态配对决策和有条件的新候选测量 | P00-07 `1bfbaa9` 后重核 P00-06，H1 改用 `gpt-6-sol` · `medium` · Standard，V2 后采用严格隔离和零工具调用，V3 后改用参考预算，评分不变 | P01 通过，P02 已封存，P03 修改前核验通过。S01 冻结于 `42e3df9`，H1 评分 7/7，总用量未决，H2 未开始 |
 | v0.12 / H2 | 远程 CPU 求解 2291A，通用工作流复用 S01 | EXP-002，与 H1 分开 | P04 基线登记失败，0 个配对，未决。未向平台提交 |
 | v0.13 / H2 | 本地 CPU 与官方评分器 | EXP-003 独立计量，重测 #0 和四个候选 | 2 例配对，1 例争议、1 例持平，未决 |
+| v0.14 / 功能开发 | 接通 S02–S04 | 复用节点、角色工具、选单和结项流程 | 保留原实验结论，暂停追加实验 |
 
 每轮结果至少补充两组版本、样本编号、选择差异、误判、Token、实际 GPU 分钟、报告路径及继续或停止的理由。本文件与英文版一起纳入版本管理。实验结果按第 5.3 节记录。
 

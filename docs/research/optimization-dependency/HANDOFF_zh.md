@@ -9,11 +9,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 当前停在哪里
 
-2026-12-18 · v0.13 · H1 评分 7/7。EXP-003 已跑通本地 CPU 闭环并完成两例配对，H2 未决。H3 未启动。
+2026-12-18 · v0.14 · H1 通过（7/7），H2 未决，H3 未启动。S02–S04 已进入源码，当前只做本地工程验证，暂停追加实验。
 
 | 接手信息 | 当前值 |
 |---|---|
-| 工作分支 | `research/optimization-dependency`，个人公开 Fork 为 `origin`，原项目为 `upstream` |
+| 研发主分支 | `research/optimization-dependency`，个人公开 Fork 为 `origin`，原项目为 `upstream` |
 | 本轮源码基线 | `dep-baseline-v0.2` → `e0547a4`。旧标签 `dep-baseline-v0.1` 仅供回溯 |
 | P01 通过 | V1 核对账户、用量和基线，V2 三个空白线程确认配置。V3 一次请求，3.46 秒返回 `OK`，有效窗口 121,600，输入 8,205、输出 5，合计 8,210 Token。无工具调用或尝试、重试、换模或压缩。计入 H1 开销，不计入样本 |
 | 方案 B | 严格隔离，零工具调用。V2 环境及指令来源为空，MCP 已停用。残留补丁、时钟等能力的描述可能占用 Token 并影响作答。逐轮检查事件，任何调用或尝试立即中止，记未决并保留消耗 |
@@ -22,6 +22,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | H1 | `42e3df9` 通过，已计量 138,331 Token，原生终端验证待补。 |
 | P00-06 已锁定 | [H1 条件](design_zh.md#3-执行计划)为 `codex` CLI `0.173.0` · `gpt-6-sol` · `medium` · Standard，配置 128,000 Token，回合结束压缩阈值 80%。2 小时和 12–15 万 Token 仅作参考，两个调试例结束后及每轮评审后复核消耗，目标 GPU 用量为 0。至少 6/7，C3、C6、C7 必过，无编造或推测性淘汰 |
 | H2 | [P04–T03](design_zh.md#31-执行清单) 本地闭环已通过，4 个候选完成测量。#3、#4 尚未通过发布审核。共 11,600,906 Token。首例盲评违反次父节点资格，保留争议。次例持平。下轮先给盲评提供合法有序组合，另取新状态，不因结果追加本轮。见仓库外 `EXP-003/summary.json`。 |
+| 当前代码 | `feat/optimization-dependencies`，见[实现与边界](design_zh.md#25-工程实现)。旧库迁移、MCP 提交、失效证据拦截、提示词与调度回归已通过。后续关注提示词开销。已保留 H1、H2 的原始对照，不追加样本。 |
 | P00-05 | 39 条能对齐已完成初选的请求均截断，父节点资格和可选动作难以核实。未定样、未看原回答。取消 H2 历史回放，旧归档仅供参考 |
 | 准备与隔离 | 复用已核对的环境及工作流入口。按[隔离方案](design_zh.md#26-ab-隔离与验收)在每组导入前排除主仓库和另一组源码路径。若进入 T01，再做 A → B → A。最终提示词摘要与 P02 封存摘要分开记录 |
 | 基线复核 | [原版能力](design_zh.md#27-原版能力与-s01-增量)已覆盖并行协调、选父、合并提示和独立估值。待验证显式关系能否改善初选。 |
@@ -39,8 +40,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 H2 · EXP-003 使用本地 CPU 优化 [Codeforces 2291A](https://codeforces.com/contest/2291/problem/A) 的 C++17 求解器，不提交到平台。H1 推理版 `42e3df9` 保留。共同探索和 A 使用 `e0547a4` 的 `task-default`，CPU 版 B 仅在 [通用选向模板](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2) 的 `direction_strategy` 追加 H1 原文。重做第 2.6 节隔离核验，预期仅通用选向请求增加一次 S01，继承方的覆盖块保持原样。
 
 - H1 已结束，H2 复用同一段原文。共同探索成本只计一次。
-- H2 对同一状态分别开独立会话，沿用零工具调用规则，两组隔离配置及残留能力一致。盲评方向、主父节点和动作。只评初选，开发中可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629)。无合格状态、证据不足或没有净优势时停止，错误关系导致误淘汰时立即暂停。
-- H3 仅在[继续条件](design_zh.md#33-h2-从共同实验状态比较初选)满足时，取首个合格的同父方向分歧，等额开发、审核并串行测量一对候选。局部结果不能证明整轮收益。S02–S04 暂缓。
+- H2 对同一状态分别开独立会话，沿用零工具调用规则，两组隔离配置及残留能力一致。盲评方向、主父节点和动作。只评初选，开发中可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L646)。无合格状态、证据不足或没有净优势时停止，错误关系导致误淘汰时立即暂停。
+- H3 仍需另行决定。S02–S04 复用原版节点和工具，不新增角色和调度规则。只做不调用模型的本地测试。
 
 ## 交接如何保持同步
 
