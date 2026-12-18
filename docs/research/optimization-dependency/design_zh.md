@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](design.md) | 简体中文
 
-v0.6 · 待评审 · 2026-12-18　对照源码 `7c016fe`　｜　设计范围为 `inference` 工作流　｜　尚未实现或运行对照实验
+v0.7 · 待评审 · 2026-12-18　对照源码 `e0547a4`　｜　设计范围为 `task-inference` 工作流　｜　尚未实现或运行对照实验
 
 进度入口　[实现步骤](#25-工程实现) · [执行清单](#31-执行清单) · [迭代记录](#35-文档与实现同步) · [Git 版本管理](#5-版本管理与开发规范)。第 2 章说明改什么，第 3 章记录完成情况。点击步骤编号查看对应任务，每步只勾一次。
 
@@ -115,16 +115,16 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 
 先验证显式记录依赖是否能改善实验选择。 现有工作流已经允许 Agent 自主选择高价值实验。若原版读完相同材料就能做出同样好的选择，增加一套图存储和调度规则只会增加维护成本。首轮用现有记录传递关系，观察它能否从提案传到实验菜单、改变选择，并在结果出来后被纠正。
 
-对照组 A 使用原版 `inference`。实验组 B 使用同版本的独立工作流副本。下表路径相对 [inference 提示词目录](../../../src/forersi/task_workflows/inference/prompts/)。仅在 B 的副本中改动，保持原有实验和审核要求。H1、H2 只做隔离的文本回放，不启动完整 ForeRSI 会话。
+对照组 A 使用原版 `task-inference`。实验组 B 使用同版本的独立工作流副本。下表路径相对 [task-inference 提示词目录](../../../src/forersi/workflows/task/inference/prompts/)。仅在 B 的副本中改动，保持原有实验和审核要求。H1、H2 只做隔离的文本回放，不启动完整 ForeRSI 会话。
 
 | 步骤与进度 | 修改文件 | 输入与改动 | 交给下一步的产物 |
 |---|---|---|---|
-| [S01 记录关系](#s01-记录关系) | [explorer/select_direction.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/select_direction.j2) | Explorer 对照父节点、同类候选及性能画像，按第 2.4 节判断关系，优先关注影响和重叠 | 提案中最多两条带依据的关系，允许未知 |
-| [S02 传递关系](#s02-传递关系) | [explorer/exploration.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/exploration.j2) | 对照实际代码修正 S01 的推断，删去不再成立的关系，将摘要写入 `experiment_spec` | 实验菜单可见的关系摘要与完整实验要求 |
-| [S03 使用关系](#s03-使用关系) | [experimenter/run_experiment.j2](../../../src/forersi/task_workflows/inference/prompts/experimenter/run_experiment.j2) | Experimenter 从菜单比较候选，判断关系是否影响本次选择 | 认领理由中写明采纳或忽略的原因，暂缓时给出恢复条件 |
-| [S04 复核关系](#s04-复核关系) | [explorer/conclude_exploration.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/conclude_exploration.j2) | Explorer 对照原判断与实验报告，记录支持、否定或仍未知的结论 | 带工况及证据出处的结项记录，供下一轮 S01 读取 |
+| [S01 记录关系](#s01-记录关系) | [explorer/select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) | Explorer 对照父节点、同类候选及性能画像，按第 2.4 节判断关系，优先关注影响和重叠 | 提案中最多两条带依据的关系，允许未知 |
+| [S02 传递关系](#s02-传递关系) | [explorer/exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/exploration.j2) | 对照实际代码修正 S01 的推断，删去不再成立的关系，将摘要写入 `experiment_spec` | 通过菜单中的记录入口查阅关系摘要与完整实验要求 |
+| [S03 使用关系](#s03-使用关系) | [experimenter/run_experiment.j2](../../../src/forersi/workflows/task/inference/prompts/experimenter/run_experiment.j2) | Experimenter 打开候选记录并独立比较，判断关系是否影响本次选择 | 认领理由中写明采纳或忽略的原因，暂缓时给出恢复条件 |
+| [S04 复核关系](#s04-复核关系) | [explorer/conclude_exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/conclude_exploration.j2) | Explorer 对照原判断与实验报告，记录支持、否定或仍未知的结论 | 带工况及证据出处的结项记录，供下一轮 S01 读取 |
 
-沿用现有 [实验菜单](../../../src/forersi/task_workflows/default/prompts/experimenter/run_experiment.j2) 和 [节点提交工具](../../../src/forersi/task_workflows/default/agents/explorer/tools.py)。首轮不改 Python 调度、SQLite、状态机、资源租约、Checker、UI 或目标推理代码。切回原版工作流即可停止试用。该试验验证关系信息的决策价值，无法单独证明完整图存储或自动调度的收益。
+沿用现有 [实验菜单](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2) 和 [节点提交工具](../../../src/forersi/workflows/task/default/agents/explorer/tools.py)。首轮不改 Python 调度、SQLite、状态机、资源租约、Checker、UI 或目标推理代码。切回原版工作流即可停止试用。该试验验证关系信息的决策价值，无法单独证明完整图存储或自动调度的收益。
 
 ## 3. 执行计划
 
@@ -152,7 +152,7 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 
 #### S02 传递关系
 
-* [ ] 按[实现表 S02](#25-工程实现)修改实验说明提示词。用调试样本核对菜单中能读到关系、原实验要求完整，已否定的推断不再影响选单。保存菜单片段。
+* [ ] 按[实现表 S02](#25-工程实现)修改实验说明提示词。用调试样本核对从菜单进入候选记录后能读到关系、原实验要求完整，已否定的推断不再影响选单。保存菜单片段。
 
 #### S03 使用关系
 
@@ -214,7 +214,7 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 首轮采用手工文本回放。使用不挂载本地目录、关闭工具与网络的独立模型会话。每例每组新开上下文，仅粘贴冻结输入和对应角色提示词中的决策段，移除两组相同的执行指令。保存实际使用的提示文本。此方法只比较决策行为，不验证真实并发、队列或资源租约。
 
 1. A 组。 基于原版 Experimenter 选单规则和原始候选说明作答。B 组不读取 A 的答案。
-2. B 组。 先用 S01、S02 从相同输入产生摘要，再把原候选说明和摘要交给 S03。不能额外提供材料。S04 仅在选择锁定后复核，复核结果不回填本轮输入。
+2. B 组。 先用 S01、S02 从相同输入产生摘要，再由 S03 从候选记录中读取说明和摘要。不能额外提供材料。S04 仅在选择锁定后复核，复核结果不回填本轮输入。
 3. 两组共用指令。 「只依据给定材料。现在只剩一个实验名额，选出下一项可执行候选。返回首选 ID、依据编号、暂缓对象及恢复条件。若无法区分，请注明。只输出文字，不运行实验。」
 4. 控制变量。 模型、推理设置、候选顺序、总预算和输出格式一致。计入 B 生成摘要的全部时间与 Token，另记 S04 复核开销。缺失的成本数据标未知。对比结果反映整套提示词调整，不能拆分归因给某一条关系。
 
@@ -236,7 +236,7 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 
 仅在 H2 通过后，从历史样本中按冻结顺序选第一例「两组首选不同、现有报告无法判断表现、同一父版本、两份代码均可重建、能用同一负载测量」的分歧。没有合适样本就跳过。若问题只能通过多轮反馈回答，也不占用本轮 GPU。
 
-1. 先锁规则。 参考 [单卡 A100 任务](../../../tasks/task-workflows/inference-optimization/sglang-single-a100_zh.md)，固定模型、精度、输入、种子和并发 1、16。记录各指标方向、允许波动及同条件历史重复测量依据。没有噪声依据且本轮无法补齐时，优先跳过。
+1. 先锁规则。 参考 [单卡 A100 任务](../../../tasks/inference/sglang-single-a100_zh.md)，固定模型、精度、输入、种子和并发 1、16。记录各指标方向、允许波动及同条件历史重复测量依据。没有噪声依据且本轮无法补齐时，优先跳过。
 2. 再测候选。 同条件父结果可用时只测两个候选，否则补一次父版本。两组各一次完整测量，单卡串行，随机顺序，独立预热。核对加载版本、触发计数、正确性、请求和输出完整性。按每次 25 分钟估算共 50–75 GPU 分钟，含启动和排障建议封顶 90 GPU 分钟。超预算即停，截断结果不得计为有效。
 3. 按工况逐项比较。 对照 A、B 及共同父版本，报告吞吐、TTFT、ITL、交互速度和设备时间。两组测量有效且满足硬约束时，若 B 相对 A 至少一项改善超过波动，其余无实质回退，记为本例支持 B。反向同理。全部落在波动内记持平，指标互有胜负或测量不可靠记未决。分别记录实际设备时间与假设可省的时间。
 
@@ -258,6 +258,7 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 | v0.4 / 待评审 | S01–S04 对应四处实现，第 3.1 节统一勾选 | 尚未实施，未运行 A/B | 从 P01 开始 |
 | v0.5 / 待评审 | 拆分 H1–H3，补充关系格式、反例、隔离回放与盲评规则 | 仅核查历史归档，尚未改动提示词或执行验证 | 从 P01 开始，H1 未通过时暂停后续投入 |
 | v0.6 / 待评审 | 纳入 Git，固定基线、分支、实验编号和回退流程 | 仅文档及版本管理准备，未实施或评测 | P01 先确认对照版本与决策对象 |
+| v0.7 / 待评审 | 同步上游 `e0547a4`，更新模板路径、选单读取方式及贡献规范 | `dep-baseline-v0.2`，未开展实验 | 从新基线开始 P01 |
 
 每轮结果至少补充两组版本、样本编号、选择差异、误判、Token、实际 GPU 分钟、报告路径及继续或停止的理由。本文件与英文版一起纳入版本管理。实验结果按第 5.3 节记录。
 
@@ -280,9 +281,9 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 
 ### 5.1 研发分支与基线
 
-首轮以原始提交 `7c016fe6530ac96cef79b2b6a7961906f44e4174` 为参照。准备时上游 `main` 已到 `e0547a4`，领先 62 个提交。P01 需确认这段差异是否影响假设。若选择更新版本，单独评审同步差异，创建新基线标签，为两组同时更换起点。保留原标签与旧结果。
+本轮以 `dep-baseline-v0.2` 指向的上游 `main` 提交 `e0547a48518813d7bee95ca93239da853811ca74` 为共同起点。`dep-baseline-v0.1` 保留原版本 `7c016fe`。两者相差 62 个提交，不能直接用旧版 A 对比新版 B。
 
-版本差异已影响第 2.5 节。基线使用 `inference`，提示词位于 `src/forersi/task_workflows/inference/prompts/`。上游 `e0547a4` 使用 `task-inference`，对应目录为 `src/forersi/workflows/task/inference/prompts/`。移植时重新核对四个模板及继承关系，避免直接复制旧版目录。
+本轮使用 `task-inference`，第 2.5 节的四份模板均继承 `task-default` 中的对应模板。新版实验菜单展示候选摘要、独立评估和记录入口。选单前需读取对应记录，不能假设菜单直接展示了完整的 `experiment_spec`。
 
 | 引用 | 用途 |
 |---|---|
@@ -290,12 +291,13 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 | `origin/main` | 个人公开 Fork 的主线。实验不合入此分支 |
 | `research/optimization-dependency` | 个人 Fork 的长期研发分支。汇总已评审的文档和阶段改动 |
 | `docs/dependency-design` | 第一份文档子分支。合并后从研发分支查阅最新设计 |
-| `dep-baseline-v0.1` | 附注标签，固定本轮未改动的工作流。文档版本与实验版本独立编号 |
+| `dep-baseline-v0.1` | 原始基线，保留以便回溯 |
+| `dep-baseline-v0.2` | 本轮未修改的上游工作流，供 A、B 共同使用 |
 
 ### 5.2 每次修改与评审
 
 1. 从最新研发分支按需创建短期分支。H1 用 `feat/h1-dependency-analysis`，H2 用 `feat/h2-dependency-decision`，H3 的实验配置和报告用 `test/h3-dependency-benchmark`。修复用 `fix/<topic>`。不预建尚未开始的分支。
-2. 先更新本设计、对应验收条件和清单。每个提交只解决一个问题，使用英文 Conventional Commits，例如 `docs(research): define dependency evaluation criteria`。提交前检查暂存差异，只加入本次文件。
+2. 先更新本设计、对应验收条件和清单。每个提交只解决一个问题，按上游规范使用英文方括号标签，例如 `[Docs] [Workflows] Define dependency evaluation criteria`。提交前检查暂存差异，只加入本次文件。
 3. 推送到 `origin` 的同名分支。公开分支可随时查阅。评审时比较子分支与研发分支，核对步骤编号、实现、证据、未决风险及文档是否一致。
 4. 通过评审后合入研发分支，保留合并提交（`--no-ff`）。失败实验可保留提交和结果摘要，不将失败实现合入研发分支。没有跑过的检查保持未勾选。
 
@@ -314,6 +316,6 @@ ForeRSI 已经鼓励底层探索、快速筛选、淘汰重复实验和合并成
 
 ### 5.4 回退与上游贡献
 
-- 查看旧版本时可用 `git worktree add --detach ../fore-rsi-baseline dep-baseline-v0.1` 创建独立工作区。目标目录须空闲。要继续开发时从所需标签创建新的短期分支。
+- 查看旧版本时可用 `git worktree add --detach ../fore-rsi-baseline dep-baseline-v0.2` 创建独立工作区。目标目录须空闲。要继续开发时从所需标签创建新的短期分支。
 - 已公开的错误提交用 `git revert <提交>` 撤销。撤销合并前确认第一父节点是研发分支，再执行 `git revert -m 1 <合并提交>`。记录原因和受影响的实验，保留原历史。
 - 只有在结果支持贡献时，再从最新 `upstream/main` 创建独立贡献分支，精选已验证的改动并重新核验。按[贡献指南](../../../CONTRIBUTING_zh.md)向原作者的 `main` 提交聚焦单一主题的 PR。涉及公开 SDK、存储结构或角色生命周期时先与维护者讨论提案。
