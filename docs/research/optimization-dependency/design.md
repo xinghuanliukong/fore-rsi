@@ -99,7 +99,7 @@ Keep v0.7 identifiers S02 transfer, S03 experiment selection and S04 reassessmen
 
 ### 2.6 A/B isolation and verification
 
-2026-12-18 · P00-03 approved the isolation plan. Create two Git worktrees at P03. Keep A read-only at detached `dep-baseline-v0.2`. Branch B from the latest research commit. Share Conda dependencies and start a fresh `python -I -B` process in each root. Before importing, reject preloaded `forersi` modules, remove source paths for the editable checkout and the other arm, and put the current arm’s `src` first. Leave the shared installation unchanged.
+2026-12-18 · P00-03 approved the isolation plan. P03 created both Git worktrees. Keep A read-only at detached `dep-baseline-v0.2`. Branch B from the latest research commit. Share Conda dependencies and start a fresh `python -I -B` process in each root. Before importing, reject preloaded `forersi` modules, remove source paths for the editable checkout and the other arm, and put the current arm’s `src` first. Leave the shared installation unchanged.
 
 - P03. Record full commits and compare source and dependency declarations. Check that all loaded ForeRSI modules, the built-in workflow root, workflow classes and [files resolved by Jinja2](../../../src/forersi/utils/prompt_renderer.py#L57) belong to the correct tree. Compare SHA-256 hashes for seven templates. Check `explorer/select_direction.j2`, `explorer/system.j2` and `common/system.j2` in both workflows plus the shared `default/prompts/common/user.j2`. Resolve every `task-default/` parent explicitly.
 - Rendered prompts. At P03, before editing, require identical rendered prompts with the same frozen context and logical paths. After S01 and again at T01, load A → B → A in fresh processes. Both A results must match. The only source change allowed is in the target template. B must add the frozen S01 exactly once in `direction_strategy`, with only that addition in the final prompt. Stop on any unexpected source or difference.
@@ -141,7 +141,7 @@ Use the [Chinese checklist](design_zh.md#31-执行清单) as the single progress
 
 - P00-01 Verified the interpreter, installation metadata, source and workflow entries. Installation metadata matches the source.
 - P00-02 Inspect `Get-Command fore-rsi`, `fore-rsi --version` and `fore-rsi --help`. Resolve `task-default` and `task-inference` with the loader without launching tasks. Record the classes and template sources.
-- P00-03 Approved the [isolation plan](#26-ab-isolation-and-verification). Worktree creation and verification are pending.
+- P00-03 Approved the [isolation plan](#26-ab-isolation-and-verification). See P03 for worktree creation and verification.
 - P00-04 Completed the [baseline review](#27-baseline-and-s01). Incremental value remains a hypothesis.
 - P00-05 Completed the archive check on 2026-12-18. Of 51 candidate requests, 39 matched completed `select_direction` steps. All 39 had truncated content. Parent eligibility and alternatives could not be reliably established. No cases were selected or original answers inspected. Retire historical replay from H2 and keep the archive for background only.
 - P00-06 (H1) Passed review again on 2026-12-18. After Codex [retired `gpt-5.4` for ChatGPT sign-in](https://learn.chatgpt.com/docs/models), the revised settings above were approved. Option B was approved after V2. Residual tool descriptions are allowed. Calls and attempts are prohibited. After V3, H1 time and token figures became planning estimates. Retries and section 3.2 acceptance criteria are unchanged.
@@ -163,7 +163,9 @@ Under `src/forersi/workflows/task/`, `task-default` resolves to `TaskDefaultWork
 - P02 Verified the sealed material on 2026-12-18. `EXP-001/P02` keeps two development cases, seven tests and review material separate outside the repository. It includes ten anonymous inputs (the C6 follow-up is separate), nine scoring keys and nine source records.
   - Two cases use historical facts alone, six combine historical evidence with explicit synthetic conditions, and one is entirely synthetic. Checked 20 patch or log excerpts and two AIPerf records against 12 original files. Each prompt identifies synthetic evidence.
   - All 31 files were marked read-only and verified. The SHA-256 of `SHA256SUMS` is `1d4d51969f8e5ac56d10c3602083175851a91dfc736eaa52a8a28993c137efbb`. Only the case materials are frozen. Verify S01 and the complete prompts separately before use.
-- P03 Create the worktrees and verify source, load paths, template hashes and rendered prompts before editing under section 2.6.
+- P03 Passed the pre-edit checks in section 2.6 on 2026-12-18. Evidence is outside the repository in `EXP-001/P03/verification.json`.
+  - A is detached at `e0547a48518813d7bee95ca93239da853811ca74` with read-only tracked files. B starts at `981384b39739a04586cd42d0b902bbacd5ef7114` on `feat/h1-dependency-analysis`. Only four research documents differ.
+  - Three fresh processes in A → B → A order matched on all 461 files under `src` and on dependency declarations. Each loaded 123 ForeRSI modules, the built-in workflows, both workflow classes and three parent templates from its own tree. All seven template hashes matched. Each workflow produced byte-identical system and user prompts across runs using a frozen synthetic context. No P02 cases were used.
 
 #### S01 Record
 
@@ -245,7 +247,7 @@ Compare throughput, TTFT, ITL, interactivity and device time by workload against
 
 After a completed step, blocker or design change, update the current state, evidence and next action in the [handoff](HANDOFF.md) and its Chinese counterpart. Keep progress checkboxes in the Chinese design only. Record machine-specific changes in the untracked `HANDOFF.local.md`.
 
-Revise behavior and criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) covers v0.1 through v0.11. Following the P00-05 archive check, v0.11 replaces historical replay with shared GPT exploration, paired choices from frozen states and optional measurements of newly implemented candidates. After P00-07 (`1bfbaa9`), P00-06 was reviewed again for `gpt-6-sol` · `medium` · Standard with unchanged scoring. After V2, Option B retained strict isolation and required zero tool calls and attempts. V3 passed and H1 now uses time and token estimates. P01 is complete. P02 materials are sealed. P03 has not started. Confirm H2 and H3 budgets after H1 passes. Isolation checks remain due at P03, S01 and T01. S01 is unimplemented and no research cases have run.
+Revise behavior and criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) covers v0.1 through v0.11. Following the P00-05 archive check, v0.11 replaces historical replay with shared GPT exploration, paired choices from frozen states and optional measurements of newly implemented candidates. After P00-07 (`1bfbaa9`), P00-06 was reviewed again for `gpt-6-sol` · `medium` · Standard with unchanged scoring. After V2, Option B retained strict isolation and required zero tool calls and attempts. V3 passed and H1 now uses time and token estimates. P01 is complete. P02 materials are sealed. P03 passed the pre-edit checks. Confirm H2 and H3 budgets after H1 passes. Repeat the isolation checks at S01 and T01. S01 is unimplemented and no research cases have run.
 
 ## 4. Problems addressed
 
