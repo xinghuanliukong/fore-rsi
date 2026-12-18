@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](design_zh.md)
 
-v0.6 · Proposed · 2026-12-18 · Reference `7c016fe` · Scope `inference` · No implementation or comparative trials yet.
+v0.7 · Proposed · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
 
 [Implementation](#25-implementation) · [Checklist](#31-checklist) · [Revision history](#35-keeping-the-design-current) · [Git workflow](#5-version-control-and-development)
 
@@ -83,16 +83,16 @@ Only verified technical prerequisites can block execution. Effects prompt target
 
 ### 2.5 Implementation
 
-A uses the original `inference` workflow. B starts from the same revision in a separate directory. Change only these [prompt templates](../../../src/forersi/task_workflows/inference/prompts/). H1 and H2 use isolated text sessions.
+A uses the original `task-inference` workflow. B starts from the same revision in a separate directory. Change only these [prompt templates](../../../src/forersi/workflows/task/inference/prompts/). H1 and H2 use isolated text sessions.
 
 | Step | File | Output |
 |---|---|---|
-| [S01 Record](#s01-record) | [explorer/select_direction.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/select_direction.j2) | Cite relevant parents, competing candidates and profile evidence |
-| [S02 Transfer](#s02-transfer) | [explorer/exploration.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/exploration.j2) | Correct the proposal against the implementation and include the summary in the experiment specification |
-| [S03 Use](#s03-use) | [experimenter/run_experiment.j2](../../../src/forersi/task_workflows/inference/prompts/experimenter/run_experiment.j2) | Explain the decision and when deferred work can resume |
-| [S04 Reassess](#s04-reassess) | [explorer/conclude_exploration.j2](../../../src/forersi/task_workflows/inference/prompts/explorer/conclude_exploration.j2) | Record evidence and remaining uncertainty for the next Explorer |
+| [S01 Record](#s01-record) | [explorer/select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) | Cite relevant parents, competing candidates and profile evidence |
+| [S02 Transfer](#s02-transfer) | [explorer/exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/exploration.j2) | Correct the proposal against the implementation and include the summary in the experiment specification |
+| [S03 Use](#s03-use) | [experimenter/run_experiment.j2](../../../src/forersi/workflows/task/inference/prompts/experimenter/run_experiment.j2) | Read candidate records, explain the decision and state when deferred work can resume |
+| [S04 Reassess](#s04-reassess) | [explorer/conclude_exploration.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/conclude_exploration.j2) | Record evidence and remaining uncertainty for the next Explorer |
 
-Reuse the [menu](../../../src/forersi/task_workflows/default/prompts/experimenter/run_experiment.j2) and [submission tools](../../../src/forersi/task_workflows/default/agents/explorer/tools.py). Leave scheduling, persistence, leases, review, UI and inference code unchanged. Switching back to A ends the trial. This tests the value of sharing information before investing in graph storage.
+Reuse the [menu](../../../src/forersi/workflows/task/default/prompts/experimenter/run_experiment.j2) and [submission tools](../../../src/forersi/workflows/task/default/agents/explorer/tools.py). Leave scheduling, persistence, leases, review, UI and inference code unchanged. Switching back to A ends the trial. This tests the value of sharing information before investing in graph storage.
 
 ## 3. Pilot plan
 
@@ -119,7 +119,7 @@ Modify the proposal instructions. Save a supported and an unknown example, inclu
 
 #### S02 Transfer
 
-Check a development case in the rendered menu. Keep original experiment requirements and remove refuted assumptions from decisions.
+Follow the menu link to the development case’s record and verify the relationship summary. Keep original experiment requirements and remove refuted assumptions from decisions.
 
 #### S03 Use
 
@@ -168,13 +168,13 @@ Count reconstructed cases separately. Pause on mistaken exclusions or fewer than
 
 ### 3.4 H3 optional hardware check
 
-After H2 passes, select the first unresolved disagreement with reproducible candidates from a common parent and workload. Skip if none qualifies or several feedback cycles are required. Follow the [single-A100 task](../../../tasks/task-workflows/inference-optimization/sglang-single-a100.md). Freeze model, precision, input, seed, concurrency 1 and 16, and tolerances from comparable repeated runs.
+After H2 passes, select the first unresolved disagreement with reproducible candidates from a common parent and workload. Skip if none qualifies or several feedback cycles are required. Follow the [single-A100 task](../../../tasks/inference/sglang-single-a100.md). Freeze model, precision, input, seed, concurrency 1 and 16, and tolerances from comparable repeated runs.
 
 Measure both candidates in random order with separate warmups, reusing a comparable parent measurement or adding one. At 25 minutes each, expect 50–75 GPU minutes with a proposed 90-minute cap including startup. Verify code provenance, trigger counts, correctness and full outputs. Compare throughput, TTFT, ITL, interactivity and device time separately by workload. Require at least one gain outside tolerance with no material regression. Apply the same rule to both groups. Ties fall within tolerance. Trade-offs, truncation or uncertain noise remain unresolved. Report only the local result.
 
 ### 3.5 Keeping the design current
 
-Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.6. No experiments have run.
+Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.7. No experiments have run.
 
 ## 4. Problems addressed
 
@@ -195,15 +195,15 @@ The pilot focuses on Q2, Q3 and Q8.
 
 ### 5.1 Branches and baseline
 
-The annotated tag `dep-baseline-v0.1` pins `7c016fe6530ac96cef79b2b6a7961906f44e4174`. At setup, upstream `e0547a4` was 62 commits ahead. Review relevant changes at P01. If updating, freeze a new baseline for both groups. Preserve old tags and results.
+Both arms start from `dep-baseline-v0.2`, pinned to upstream `main` at `e0547a48518813d7bee95ca93239da853811ca74`. Keep `dep-baseline-v0.1` at `7c016fe` for historical reference. The two versions differ by 62 commits. Do not compare an old A with a new B.
 
-Section 2.5 targets `inference` at `src/forersi/task_workflows/inference/prompts/`. Upstream `e0547a4` uses `task-inference` at `src/forersi/workflows/task/inference/prompts/`. Check all four templates and their inheritance before porting the changes.
+Use `task-inference`. All four templates in section 2.5 extend their `task-default` counterparts. The menu lists summaries, independent assessments and record paths. Consult the record before selection because the full `experiment_spec` is not displayed in the menu.
 
 Keep `upstream/main` and the public fork’s `origin/main` separate from experiments. Integrate reviewed work in `research/optimization-dependency`. The first documentation branch is `docs/dependency-design`.
 
 ### 5.2 Review cycle
 
-Branch from the research branch as needed. Use `feat/h1-dependency-analysis`, `feat/h2-dependency-decision`, `test/h3-dependency-benchmark` and `fix/<topic>`. Update the design and acceptance criteria first. Use focused English Conventional Commits. Inspect staged files and push only the intended branch to `origin`. Review the diff, evidence and risks. Preserve a merge commit with `--no-ff`. Keep failed implementations out of the integration branch.
+Branch from the research branch as needed. Use `feat/h1-dependency-analysis`, `feat/h2-dependency-decision`, `test/h3-dependency-benchmark` and `fix/<topic>`. Update the design and acceptance criteria first. Use English bracket tags such as `[Docs] [Workflows] Define dependency evaluation criteria`. Inspect staged files and push only the intended branch to `origin`. Review the diff, evidence and risks. Preserve a merge commit with `--no-ff`. Keep failed implementations out of the integration branch.
 
 ### 5.3 Reproducibility
 
@@ -211,6 +211,6 @@ Freeze code before measuring. Record the full `git rev-parse HEAD` for each arm.
 
 ### 5.4 Recovery and upstream contribution
 
-Use `git worktree add --detach ../fore-rsi-baseline dep-baseline-v0.1` with an available destination to inspect the baseline. Start a new branch from a tag to resume development. Revert published changes with `git revert <commit>`. For a merge, confirm the research branch is the first parent before using `git revert -m 1 <merge>`. Preserve the reason and affected experiment IDs.
+Use `git worktree add --detach ../fore-rsi-baseline dep-baseline-v0.2` with an available destination to inspect the baseline. Start a new branch from a tag to resume development. Revert published changes with `git revert <commit>`. For a merge, confirm the research branch is the first parent before using `git revert -m 1 <merge>`. Preserve the reason and affected experiment IDs.
 
 If results warrant a contribution, start from current `upstream/main`, select the validated changes, verify again and follow the [contribution guide](../../../CONTRIBUTING.md). Discuss public SDK, storage or role lifecycle changes with maintainers before proposing them.
