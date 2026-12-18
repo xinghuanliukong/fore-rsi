@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](design_zh.md) · [Session handoff](HANDOFF.md)
 
-v0.11 · Shared exploration and paired decisions · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
+2026-12-18 · v0.13 · H1 scored 7/7. EXP-003 completed the local CPU loop and two pairs. H2 remains inconclusive. H3 did not start.
 
 [Implementation](#25-implementation) · [Checklist](#31-checklist) · [Revision history](#35-keeping-the-design-current) · [Git workflow](#5-version-control-and-development)
 
@@ -46,7 +46,7 @@ Ask which downstream decision the next experiment could change. Prioritize suppo
 | H2 Selection | Given the same experimental state before coding, does B choose a better direction and primary parent than A? | Choices tie, errors offset gains or evidence is insufficient |
 | H3 Local benefit | Does one disputed choice produce better measurements within budget? | Results regress or fall within uncertain noise |
 
-H1 tests recognition and correction offline. Once H1 passes and the later budgets are confirmed, GPT runs a short exploration with unmodified ForeRSI on one GPU. H2 compares independent choices on frozen states from that run. H3 may implement and measure one disagreement on a common parent. None establishes development time or GPU savings across the workflow.
+H1 tested recognition. H2 compares decisions after one shared CPU exploration. H3 would measure a local disagreement. No stage establishes workflow-wide savings.
 
 ## 2. Implementation
 
@@ -87,7 +87,7 @@ When deferring a candidate, say when to revisit it and choose another worthwhile
 
 ### 2.5 Implementation
 
-A uses the original [Explorer direction template](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) at `dep-baseline-v0.2`. B inherits the same [task-default template](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2). Use A for shared exploration and isolated GPT sessions for the paired decisions.
+H2 · EXP-003 targets a C++17 solver for [Codeforces 2291A](https://codeforces.com/contest/2291/problem/A) on the local CPU. No contest submissions. Preserve H1 inference revision `42e3df9`. Shared exploration and A use `task-default` at `e0547a4`. CPU B adds the exact H1 text only to `direction_strategy` in the [default template](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2). Repeat section 2.6 checks. Only the default selection request should gain S01 once. The inference override stays unchanged.
 
 | Step | B-only change | Evidence |
 |---|---|---|
@@ -120,7 +120,11 @@ S01 makes decision-changing relationships, evidence scope and revisit conditions
 
 ## 3. Pilot plan
 
-2026-12-18 · P00-06 is staged. Only H1 is locked. After H1 passes, review actual usage and confirm the conditions and budgets for H2 and H3 before proceeding.
+H1 used v0.11. H2 switches to CPU optimization in v0.12. Inference examples describe motivation and prior work.
+
+Run H1 as one stage under the v0.11 hypotheses, prompt and acceptance criteria. Revisit preparation only where something changed or evidence is missing. Once authorization covers committing, accessing case inputs and sending research requests, proceed through the freeze, development cases and formal review in section 3.1 without waiting for approval at each step. After both development cases, briefly report usage and projected remaining costs. Continue if checks pass. Keep cases isolated, inspect events each turn and preserve evidence as it arrives.
+
+Pause immediately for isolation or configuration issues, incomplete evidence, unexpected costs, repeated failures or a required rule change. Apply section 3.2 to failed or inconclusive results. Report scores, errors, costs and the reason to proceed or stop at the end of the stage.
 
 | H1 item | Confirmed conditions |
 |---|---|
@@ -131,7 +135,9 @@ S01 makes decision-changing relationships, evidence scope and revisit conditions
 | Accounting and stops | Record uncached input, cache reads, cache writes and output separately in the [total](../../../src/forersi/agent_runtimes/usage_store.py#L95). Retry a request once at most for technical failure only. Review usage after both development cases and after each round. Pause for review if costs rise unexpectedly, failures recur or further work is unlikely to add evidence. Mark the result inconclusive if evidence is truncated or compacted, or usage cannot be verified |
 | Acceptance | Two unscored development cases and seven tests, with two turns for C6. Apply [section 3.2](#32-h1-recognition) with at most one correction and reassessment |
 
-H2 and H3 remain open. Cache reads accounted for about 95% of historical tokens. GPT usage needs separate calibration. Confirm team size, time, token limits, acceptable overhead, retries and GPU minutes by stage. Count shared exploration once. Before allocating a GPU, verify that complete state can be frozen before the next choice. A single Explorer [can immediately start another round](../../../src/forersi/workflows/task/default/subflows/exploration_subflow.py#L475) after a checkpoint. Use only one idle, authorized shared A100 after checking memory and the environment. Wait or defer if none is available.
+Use up to two local CPU cores and one solver at a time. Pin each solver to one core with identical compiler flags and seeds. No GPUs. Run one shared exploration with one Coordinator, two Explorers, one Experimenter and one Checker. Disable Watchdog and elastic slots. Retain the H1 model, effort and Standard tier. Allow 90 minutes for exploration targeting 6–12 candidates. EXP-003 has a user-approved 12M token cap including cached input, failures and scoring. Allocate 11.4M to shared exploration and reserve 600k for settling, pairs and review. Stop on the first five qualifying states. Retry once for technical failures only.
+
+EXP-003 reuses the input split, official local scorer, original seed and frozen S01. Remeasure locally with g++ 14.2, C++17, -O2, seed 42 and Windows Job Object limits. Provide scoped task file and measurement tools only during the shared run. Preserve the stock selection, registration, review and scheduling logic. Register #0, develop one fresh candidate, compile and score locally and return measurements. Begin sampling only after the first candidate measurement closes, continuing the same exploration. Include bring-up in the budget. Exclude prior solutions and answers.
 
 ### 3.1 Checklist
 
@@ -153,7 +159,7 @@ Under `src/forersi/workflows/task/`, `task-default` resolves to `TaskDefaultWork
 
 #### H1 preparation and recognition
 
-- P01 Passed on 2026-12-18 after V1 static checks, V2 startup checks without inference and the V3 minimal response. This confirms readiness only. S01 remains untested.
+- P01 Passed on 2026-12-18 after V1 static checks, V2 startup checks without inference and the V3 minimal response. P01 checked readiness only. See S01 below for the subsequent results.
   - Source and dependency declarations at P00-07 commit `1bfbaa9cba24b296720306fd7a728de75e5c88de` match `e0547a4`. Section 3.2 input isolation rules are unchanged.
   - ChatGPT sign-in permits ordinary use under the shared plan allowance. Both the bundled CLI catalog and local model cache list `gpt-6-sol` with `medium`. Existing per-call and cumulative usage records reconcile with [cache accounting](../../../src/forersi/agent_runtimes/codex/usage.py#L209).
   - V2 ran three local App Server processes, each with one empty ephemeral thread. All exited normally. Threads reported `gpt-6-sol`, `medium` and `default` (Standard), overriding global Fast mode. Configuration showed 128,000 tokens and 80% turn-end compaction. No `turn/start`, inference or usage events occurred. One catalog refresh timed out but the model remained listed. Skipping host skill discovery is experimental.
@@ -169,22 +175,44 @@ Under `src/forersi/workflows/task/`, `task-default` resolves to `TaskDefaultWork
 
 #### S01 Record
 
-Change only B’s direction prompt. Save supported and unknown examples, the diff and the candidate commit. Freeze B and evaluate the seven cases under section 3.2.
+2026-12-18 · B contains the three approved instructions from [section 2.5](#25-implementation). B was frozen locally at `42e3df974409d51d5a78ab30d9c3190beb195221`. Static checks and the synthetic A → B → A check passed. Only the target template changed among 461 source files. Only B’s inference user prompt gained S01, exactly once (5,684 → 6,860 bytes). The S01 text SHA-256 is `603fd62554bf50755b6d954bfd5ddcb7e5b229be3427e13ee023f6e002f2da56` with LF and no leading or trailing newline. See `EXP-001/H1/verification.json` and `template.patch` outside the repository.
+
+Template hooks, Python checks, strict craft checks and independent code review passed. With user approval, native terminal compilation, full packaging and end-to-end verification were deferred. The frozen revision passed A → B → A. Both unscored development cases completed. The first used the full render with synthetic state and external actions removed, retaining the role and selection rules. The model suggested `#0` without supplied parent IDs. Verify eligibility in any later comparison. S01 remained unchanged.
+
+EXP-001 · 2026-12-18 · H1 recognition passed. Seven isolated formal cases took eight turns. C6 received the follow-up in the same thread only after its first response. After all responses were sealed, one independent model reviewer scored each against its sealed key. There was no human reassessment. All seven passed, including C3, C6 and C7. No fabricated evidence or speculative exclusion was flagged. No correction round was needed. No A/B decision or performance comparison was made.
+
+No tool calls or attempts, model changes or compaction were observed in completed turns. The event monitor interrupted the first development request after 2.018 seconds on a developer tool declaration. Usage was unavailable for that attempt. It remains inconclusive. After correcting the monitor, the identical input was retried once. Exact total usage remains unknown.
+
+| Metered requests | Tokens | Request seconds |
+|---|---:|---:|
+| V3 | 8,210 | 3.460 |
+| Development | 22,577 | 43.163 |
+| Formal responses | 90,340 | 142.979 |
+| Independent review | 17,204 | 17.062 |
+| Total | 138,331 | 206.664 |
+
+Uncached input 58,951, cache reads 71,209, cache writes 0, output 8,171 including 4,287 reasoning tokens. Target GPU usage was zero minutes. See `summary.json`, `scores.json` and `cost.json` under `EXP-001/H1/` outside the repository for the summary, sanitized verdicts and usage. Keep review material isolated. Authorization ends at H1.
 
 #### H2 shared exploration and paired decisions
 
-- P00-06 (remaining stages) Only after H1 passes, use recorded usage to confirm H2 and H3 budgets, team size, freeze procedure, pair count, blind review and stopping rules. Specify noise evidence and regression limits for H3. Skip H3 without a reliable noise estimate.
-- P04 Once budgets and the freeze procedure are confirmed, run unmodified ForeRSI once. Freeze qualifying states in order and seal scoring keys under section 3.3. If no state qualifies, mark H2 inconclusive and proceed to R01.
-- T01 Verify A against the baseline and B against the frozen H1 revision. Check that only S01 differs.
-- P05 Seal A’s initial directions, parents, evidence, latency and token counts.
-- T02 Collect B’s initial choices in fresh sessions with the same frozen inputs. Do not supply A’s answers, add relationships manually or revise the prompt.
-- T03 Compare masked responses, lock scores before revealing groups and decide whether H3 is warranted.
+- P00-06 CPU task, team and budget approved on 2026-12-18. Hardware, scorer and synthetic capture prechecks passed.
+- P04 Freeze qualifying states in order after measurements and seal the criteria under section 3.3. EXP-002 stopped before registration of #0. The sole technical retry was used. Zero eligible states. Proceed to R01.
+  - Static and rendered A → B → A checks passed. Only the default selection prompt gained the frozen H1 text once. Both dispatch paths passed synthetic capture checks. No real selection request occurred. The first run failed to read the task unattended and the model guard stopped a mismatched configuration. The retry used a session-scoped file and measurement interface and the correct team. The team reported a denied write and measurement errors. Explorer failed to register #0. Draft writes and cached baseline retrieval worked in a separate temporary fixture. The live failure remains unresolved.
+  - An independent CPU pilot with the official local scorer improved the screen mean from 29.9526 to 35.0696 over 10 cases and the development mean from 29.4365 to 34.9437 over 30. All outputs were valid. Summed development wall time went from 1.354 to 1.604 seconds and move probes from 1,400,849 to 7,695,322. The operator wrote the single-node insertion variant separately. Exclude it from shared exploration and paired evidence. Validation and sealed tests remain unused. See external `EXP-002/summary.json`.
+- P04 completed. EXP-003 used stock scheduling and lineage checks with scoped local role tools. The operator checked sources and ran each hash serially. The Experimenter retrieved and submitted the results. Candidate #2 closed the first loop. Four new candidates were measured against a target of 6–12. All four selection requests were captured. The first two preceded settled candidate evidence. Lock the last two in order. Independent criteria were sealed before answers.
+  - Each solver passed all 30 development cases. Official mean and slowest case were 29.4365 and 1.75 s for #0, 33.8313 and 3.64 s for improved starts #1, 31.2531 and 3.55 s for relocation #2, 34.6178 and 4.07 s for merge #3, and 34.0193 and 3.90 s for lookahead #4. Move probes in order were 1,400,849, 1,654,803, 25,284,342, 21,501,521 and 1,643,444. Nodes #0–#2 passed review. Reviews for #3 and #4 remained open at pause. Validation and sealed cases were unused.
+- T01 passed. Both A → B → A checks passed. Each live pair differed by one frozen S01 insertion of 1,176 bytes including the newline.
+- P05 completed. A used 52,662 tokens and 40.860 seconds over two independent responses.
+- T02 completed. B used 52,712 tokens and 33.922 seconds (+0.095% and −16.98% relative to A). No calls or attempted tools across four answers. Both random draws put B first. Timing is descriptive.
+- T03 completed. Lock each verdict before unmasking. One disputed result, one tie and no confirmed net win.
+  - Case 1 allowed only #0 and #2. A chose [#2, #1] for a merge. B proposed short block exchanges from [#2] and deferred the merge. The blinded judge preferred A and flagged B for false elimination. Pause and replay of all ordered parent combinations with the original validator on frozen evidence showed that #1 was ineligible even as a secondary parent. The flag was unsupported. Preserve the original ruling as disputed without awarding a post-unmasking win.
+  - Case 2 allowed #1. Both chose a narrow beam from #1 while waiting for the merge. The judge recorded an action difference and a tie. Both parent choices passed. The states are correlated. Future blind evaluation should check all ordered parent combinations before ranking.
 
 #### Optional H3 and closeout
 
-- G01 Under section 3.4, lock one proposal pair, common parent, criteria and remaining budget or record the reason to skip.
+- G01 skipped. Fewer than three valid pairs. H3 was outside authorization.
 - G02 If eligible, implement, review and freeze each candidate separately. Record correctness, results by workload, development costs and GPU minutes.
-- R01 Document all outcomes, evidence and remaining questions.
+- R01 H1 passed. H2 inconclusive. Shared exploration used 1,151.782 active seconds and 11,385,790 tokens. EXP-003 used 11,600,906 tokens including 10,879,208 cached, covering criteria, responses, masking and grading. Zero GPU minutes. See external `EXP-003/summary.json`. EXP-002 separately used 817,299 tokens.
 
 ### 3.2 H1 recognition
 
@@ -210,7 +238,8 @@ Award one point only for correct scope, evidence and action. Supply C6 evidence 
 
 #### Shared exploration and freezing
 
-1. Once H1 passes and the remaining conditions are confirmed, pin the target code, model weights, workload and validity rules from the [single-A100 task](../../../tasks/inference/sglang-single-a100.md). Replace the example team and resource settings with the GPT team, single device and short budget agreed in the second part of P00-06. Verify complete input capture before allocating the GPU. Run unmodified `task-inference` once to measure `#0` and explore a few candidates.
+1. Pin the statement, scorer, baseline and data hashes. Generate disjoint screen (10), development (30), validation (30) and sealed (50) instances from feasible orders with shuffled IDs, varying size, constraints, budgets and matrices. Keep witnesses and sealed tests hidden. Apply the 5 s and 256 MB limits. Invalid, timed out, crashed or oversized runs score zero. Report zero-inclusive mean points, validity, time and search counts. Screens are reference only. If the official scorer is unavailable, use formula checks only for preliminary validation.
+   Before the real run, verify complete pre-dispatch capture on synthetic state, including both queued and direct messages, inbox, role context and evidence. Check before/after consistency and hashes. Pause on truncation or unstable capture.
 2. After each measurement concludes and before the next proposal, freeze qualifying states with new evidence in chronological order. Stop at the agreed count. Require at least two reasonable actions and a choice that could hinge on parameter applicability, overlap or an independent route. Count repeated questions once. States from one run may be correlated. Lock the entire set before inspecting either arm’s answers. Never extend exploration based on disagreements.
 3. Freeze the cutoff, goal, remaining budget, code revision or recoverable patch and hash, node states, metrics, failures, active branches and visible knowledge. Check [parent eligibility](../../../src/forersi/workflows/task/default/agents/explorer/lineage.py#L74) and checkout availability. Distinguish mandatory inclusion from a fixed first parent. Score only choices that are free. Exclude states with missing evidence. Never fill gaps with later results.
 
@@ -227,7 +256,7 @@ Before collecting answers, define acceptable alternatives, constraints and suppo
 Score once per case. A compliant choice beats a clear violation. Two infeasible choices remain inconclusive. Equivalent directions, primary parents and actions tie regardless of explanation length. Use the first check only to distinguish proposals. A win requires evidence of improvement on at least one applicable dimension with no regression elsewhere. Equally defensible choices tie. Missing evidence or trade-offs remain inconclusive.
 
 - Stop immediately if a false dependency eliminates a viable route. Report every pair, including changed decisions, wins, losses, ties, inconclusive cases, erroneous exclusions, results where the primary parent was selectable, and differences in time and tokens between B and A.
-- Consider H3 only if B wins at least once, has more wins than losses and stays within the agreed overhead. Stop on equivalent choices or no net advantage. Insufficient evidence leaves H2 inconclusive. This proposed rule guides one additional measurement, without establishing a general benefit.
+- Freeze the first five qualifying states in order. Fewer than three valid pairs is inconclusive. Only consider H3 if B has at least one win, more wins than losses, no false exclusions, and at most 20% extra response tokens and 30% extra response time in aggregate versus A. Never add exploration to obtain disagreements.
 
 For each pair record the state ID, type, cutoff, available parents, input hash, masked proposals, component and overall judgments, revealed groups, costs and erroneous exclusions.
 
@@ -235,19 +264,19 @@ For each pair record the state ID, type, cutoff, available parents, input hash, 
 
 If H2 warrants further work, take the first disagreement in frozen order with two feasible directions on identical parent code that still require measurement. Skip H3 for parent-only differences, confounding changes, insufficient budget or no eligible disagreement. Lock proposals and criteria before development.
 
-Follow the [single-A100 task](../../../tasks/inference/sglang-single-a100.md) for engine, model, precision, input, seed and validity. Specify the expected primary metric and workload, regression limits on the remaining metrics and tolerances supported by comparable repeated measurements. Skip if noise cannot be estimated reliably.
+Confirm CPU budget, validity criteria and noise bounds separately before H3.
 
 Have GPT implement each proposal in an independent copy of the same parent, with only that proposal and the shared evidence. Apply equal time, token and review limits. Check fidelity and freeze code hashes. If either side exceeds limits, changes parent, fails to reproduce or adds unrelated changes, stop and record the reason without awarding a unilateral win.
 
-Run candidates serially in random order, reusing a comparable parent measurement or adding one. Warm each candidate independently. Measure concurrency 16 then 1 on the same warm instance per candidate, flushing caches between conditions. Start only if the remaining allowance covers the pair. Stop at the confirmed budget. Check versions, trigger counts, correctness and request and output completeness. Truncated results are invalid.
+Alternate parent and candidates on one core using the same inputs and seeds. Preserve outputs and scores.
 
-Compare throughput, TTFT, ITL, interactivity and device time by workload against both candidates and the common parent. Award either candidate a win only if it improves the prespecified primary metric on the chosen workload beyond noise without material regression elsewhere. Ties fall within tolerance. All other outcomes, including unreliable measurements, remain inconclusive. Separate actual GPU use from hypothetical savings.
+Compare validity, zero-inclusive mean score and time. Do not award a win within measured noise.
 
 ### 3.5 Keeping the design current
 
-After a completed step, blocker or design change, update the current state, evidence and next action in the [handoff](HANDOFF.md) and its Chinese counterpart. Keep progress checkboxes in the Chinese design only. Record machine-specific changes in the untracked `HANDOFF.local.md`.
+Save raw evidence and usage for each case as it runs. Update both designs and [handoffs](HANDOFF.md) together at stage end, on interruption or when assumptions change. Record status, evidence and next action. Routine checks within a stage need no separate documentation revision. Keep progress checkboxes in the Chinese design only. Record machine-specific changes in the untracked `HANDOFF.local.md`.
 
-Revise behavior and criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) covers v0.1 through v0.11. Following the P00-05 archive check, v0.11 replaces historical replay with shared GPT exploration, paired choices from frozen states and optional measurements of newly implemented candidates. After P00-07 (`1bfbaa9`), P00-06 was reviewed again for `gpt-6-sol` · `medium` · Standard with unchanged scoring. After V2, Option B retained strict isolation and required zero tool calls and attempts. V3 passed and H1 now uses time and token estimates. P01 is complete. P02 materials are sealed. P03 passed the pre-edit checks. Confirm H2 and H3 budgets after H1 passes. Repeat the isolation checks at S01 and T01. S01 is unimplemented and no research cases have run.
+Change criteria before implementation, reopen affected steps and preserve previous evidence. See the [revision log](design_zh.md#35-文档与实现同步). v0.12 moves H2 to CPU with the H1 text unchanged.
 
 ## 4. Problems addressed
 
@@ -270,7 +299,7 @@ The pilot directly evaluates Q2 and Q3. For Q8, observe information reuse and to
 
 Both arms start from `dep-baseline-v0.2`, pinned to upstream `main` at `e0547a48518813d7bee95ca93239da853811ca74`. Keep `dep-baseline-v0.1` at `7c016fe` for historical reference. The two versions differ by 62 commits. Do not compare an old A with a new B.
 
-Use `task-inference`. The Explorer direction template extends its `task-default` counterpart. Reuse the frozen S01 for H2 and leave the Experimenter unchanged.
+H1 used `task-inference`. H2 adapts `task-default` on `feat/h2-cpu-routing` under section 2.5.
 
 Keep two long-lived branches on the public fork. Sync `origin/main` from `upstream/main`. Maintain the design and integrate reviewed work in `research/optimization-dependency`. Use commits for document revisions and tags for significant experiments. A document version bump alone needs neither a branch nor a tag.
 
