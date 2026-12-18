@@ -9,7 +9,7 @@ English | [简体中文](HANDOFF_zh.md) · [Design](design.md) · [Single progre
 
 ## Current state
 
-As of 2026-12-18, design v0.9 awaits review. The research branch and baseline exist. P0 has not started. S01 is unimplemented and H1–H3 have not run. There is no measured improvement to report.
+As of 2026-12-18, [v0.10](design.md#35-keeping-the-design-current) incorporates the conditional review of v0.9. Only documentation changed. P0 has not started, S01 is unimplemented and H1–H3 have not run. There is no measured improvement to report.
 
 | Item | Current value |
 |---|---|
@@ -17,7 +17,7 @@ As of 2026-12-18, design v0.9 awaits review. The research branch and baseline ex
 | Pilot baseline | `dep-baseline-v0.2` → `e0547a4`. Keep `dep-baseline-v0.1` for historical reference. |
 | Next step | P00-01. Check the Conda interpreter, installed metadata, import source and workflow entry points. |
 | Known risk | At the last check the checkout declared 0.1.0 and the installed metadata reported 0.0.1. An editable import can resolve correctly while registrations remain stale. |
-| Open decisions | Freeze model, settings, budget and criteria at P00-06. Check the availability of Explorer evidence at P04. |
+| Open decisions | Screen Explorer evidence at P00-05 using time shared with P04. All resource budgets remain proposals until P00-06 confirms them alongside the model, reasoning settings and criteria. |
 
 ## Start a new session
 
@@ -31,9 +31,9 @@ The goal is to reduce rework and low-value measurements under a limited budget. 
 
 The pilot evaluates the Explorer before implementation. A uses the pinned baseline. B adds only S01 to `direction_strategy` in [select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2). Both inherit the same [task-default template](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2). The primary parent is `parent_exploration_ids[0]`. Measure incremental value over existing deduplication, parent selection and candidate assessment.
 
-- H1 checks recognition and correction. If it passes, H2 uses the same frozen B to compare direction and primary parent under blind review. Both are offline text replays without inference services or target GPUs.
+- H1 checks recognition and correction with the frozen S01 text. If it passes, H2 blindly compares initial directions, primary parents and actions. The Explorer can [switch parents](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629) during development, so final records cannot establish initial choices. Equivalent decisions tie. Keep viable independent routes when deferring another. Both gates use offline text sessions without target GPUs.
 - Earlier plans evaluated the Experimenter queue. Those records cannot stand in for pre-proposal Explorer context. Defer S02–S04, scheduling, database changes and broader redesign.
-- Consider H3 only after H2 passes and two implementations with a common parent can be reproduced. The proposed cap is 90 GPU minutes on one device. A local result cannot establish whole-workflow gains. Follow the [pilot plan](design.md#3-pilot-plan) when evidence is inconclusive.
+- H3 is optional. After H2 passes, consider it only for two reproducible implementations that match the proposals, share the same parent code and allow attribution. A local result cannot establish whole-workflow gains. Follow the [pilot plan](design.md#3-pilot-plan) for stopping rules.
 
 ## Keep the handoff current
 

@@ -9,7 +9,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 当前停在哪里
 
-更新于 2026-12-18。设计 v0.9 待评审，研发分支和基线已建立。P0 尚未开始，S01 未实现，H1、H2、H3 均未执行。没有性能收益结论。
+更新于 2026-12-18。v0.9 设计评审有条件通过，意见已纳入 [v0.10 修订稿](design_zh.md#35-文档与实现同步)。本轮只更新文档。P0 尚未开始，S01 未实现，H1–H3 均未执行，没有性能收益结论。
 
 | 接手信息 | 当前值 |
 |---|---|
@@ -17,7 +17,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | 本轮源码基线 | `dep-baseline-v0.2` → `e0547a4`。旧标签 `dep-baseline-v0.1` 仅供回溯 |
 | 下一步 | P00-01 核对 Conda 安装。先核实解释器、安装元数据、源码来源和工作流入口 |
 | 已知风险 | 上次检查时源码为 0.1.0，安装元数据为 0.0.1。可编辑安装指向当前源码并不能证明入口已更新 |
-| 尚待决定 | P00-06 锁定模型、推理设置、预算及评审条件。历史 Explorer 材料是否足够，留到 P04 核实 |
+| 尚待确认 | P00-05 预查 Explorer 历史材料，与 P04 共用检查时间。所有资源预算均为建议值，留待 P00-06 与模型、推理设置及判据一起确认。 |
 
 ## 新会话先做什么
 
@@ -31,9 +31,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 首轮只评估 Explorer 在写代码前的决策。A 使用固定基线，B 只在 [select_direction.j2](../../../src/forersi/workflows/task/inference/prompts/explorer/select_direction.j2) 的 `direction_strategy` 中增加 S01。两组继承相同的 [task-default 模板](../../../src/forersi/workflows/task/default/prompts/explorer/select_direction.j2)。主父节点是 `parent_exploration_ids[0]`。原版已有去重、父节点选择和候选评估能力，需验证新增关系信息带来的额外价值。
 
-- H1 检查关系识别和反例纠错。通过后，H2 复用同一份冻结的 B，盲评探索方向与主父节点。两关均为离线文本回放，不启动推理服务或占用目标 GPU。
+- H1 用冻结的 S01 原文检查关系和反例纠错。通过后，H2 盲评初选方向、主父节点和动作。开发中可[切换主父节点](../../../src/forersi/workflows/task/default/agents/explorer/tools.py#L629)，最终记录不能证明初选。等价决策判平，暂缓一条路线时保留可行的独立方向。两关均离线回放，不占用目标 GPU。
 - 旧版曾比较 Experimenter 排队选单。该数据不能替代 Explorer 提案前的上下文。S02–S04 暂缓，不扩大到调度器、数据库或四模块重构。
-- H3 仅在 H2 通过且有同一父版本下两份可复现实现时考虑，建议单卡最多 90 GPU 分钟。局部结果不能证明整轮工作流更优。证据不足可记未决，停止条件以[执行计划](design_zh.md#3-执行计划)为准。
+- H3 可选。H2 通过后，仅在同一父版本已有两份符合提案、差异可归因的可复现实现时考虑上卡。局部结果不能证明整轮工作流更优。按[执行计划](design_zh.md#3-执行计划)判断是否停止。
 
 ## 交接如何保持同步
 
