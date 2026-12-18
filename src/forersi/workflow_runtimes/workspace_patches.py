@@ -773,6 +773,30 @@ def archive_retired_workspace(
         write_private_text(patch_file, combined, newline="\n")
 
 
+def run_git_apply(
+    checkout: Path, diff_body: str, *, check_only: bool = False
+) -> subprocess.CompletedProcess[bytes]:
+    """Check and replay identical UTF-8 patch bytes without Windows pipe newline translation."""
+    command = ["git", "-C", str(checkout)]
+    env = None
+    if not (checkout / ".git").exists():
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
+        # Plain snapshots store normalized LF hunks, independent of system checkout preferences.
+        command.extend(["-c", "core.autocrlf=input"])
+    command.append("apply")
+    if check_only:
+        command.append("--check")
+    return subprocess.run(
+        [*command, "--whitespace=nowarn", "-"],
+        input=diff_body.encode("utf-8"),
+        capture_output=True,
+        env=env,
+        timeout=15 if check_only else 30,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+
+
 def apply_archived_workspace_patch(
     checkout: Path,
     patch_file: Path,
@@ -802,22 +826,7 @@ def apply_archived_workspace_patch(
     if has_git and patch_metadata.is_git_head_diff:
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-        input=diff_body,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=30,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    proc = run_git_apply(resolved, diff_body)
     if (
         proc.returncode != 0
         and has_git
@@ -826,18 +835,9 @@ def apply_archived_workspace_patch(
     ):
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-            proc = subprocess.run(
-                ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-                input=diff_body,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            proc = run_git_apply(resolved, diff_body)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise ValueError(f"Failed to reconstruct checkout from {patch_file}: {detail}")
     if commit_message:
         commit_dirty_git_checkout(resolved, commit_message)
@@ -963,23 +963,8 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
         return False
     if has_git and patch_metadata.is_git_head_diff and is_git_working_tree_dirty(resolved):
         return can_apply_patch_to_git_head(resolved, diff_body)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(resolved), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        proc = run_git_apply(resolved, diff_body, check_only=True)
     except (OSError, subprocess.SubprocessError):
         return False
     if proc.returncode == 0:
@@ -1017,16 +1002,7 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
             )
         if add_proc.returncode != 0:
             return False
-        check_proc = subprocess.run(
-            ["git", "-C", str(temp_worktree), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        check_proc = run_git_apply(temp_worktree, diff_body, check_only=True)
         return check_proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

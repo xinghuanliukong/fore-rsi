@@ -3391,10 +3391,10 @@ async def verify_submit_and_failure_reporting() -> None:
         # Verify parent-relative modified diffs without trailing EOF newlines, zero-diff reclaimed
         # checkouts, and symlink destination rejection before `.resolve()`.
         no_nl_base = plain_to_git_root / "no-nl-base"
-        write_private_text(no_nl_base / "first_edit.py", "line1\nline2\nline3")
-        write_private_text(no_nl_base / "append_edit.py", "a1\na2")
-        write_private_text(no_nl_base / "eof_only.py", "only1\nonly2")
-        write_private_text(no_nl_base / "crlf_same.py", "same1\nsame2\n")
+        write_private_text(no_nl_base / "first_edit.py", "line1\nline2\nline3", newline="\n")
+        write_private_text(no_nl_base / "append_edit.py", "a1\na2", newline="\n")
+        write_private_text(no_nl_base / "eof_only.py", "only1\nonly2", newline="\n")
+        write_private_text(no_nl_base / "crlf_same.py", "same1\nsame2\n", newline="\n")
         no_nl_pool = ExplorationPool(plain_to_git_root / "no-nl-session")
         no_nl_pool.add(
             ExplorationItem(
