@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](design_zh.md)
 
-v0.8 · Proposed · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
+v0.9 · Proposed · 2026-12-18 · Reference `e0547a4` · Scope `task-inference` · No implementation or comparative trials yet.
 
 [Implementation](#25-implementation) · [Checklist](#31-checklist) · [Revision history](#35-keeping-the-design-current) · [Git workflow](#5-version-control-and-development)
 
@@ -178,7 +178,7 @@ Measure both candidates in random order with separate warmups, reusing a compara
 
 ### 3.5 Keeping the design current
 
-Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.8. No experiments have run.
+Revise the behavior and acceptance criteria together before implementation. Reopen affected tasks when behavior changes and keep earlier evidence. Record date, step, version, evidence and outcome. The [revision log](design_zh.md#35-文档与实现同步) tracks the proposal from v0.1 through v0.9. No experiments have run.
 
 ## 4. Problems addressed
 
@@ -203,11 +203,21 @@ Both arms start from `dep-baseline-v0.2`, pinned to upstream `main` at `e0547a48
 
 Use `task-inference`. The Explorer direction template extends its `task-default` counterpart. Reuse the frozen S01 for H2 and leave the Experimenter unchanged.
 
-Keep `upstream/main` and the public fork’s `origin/main` separate from experiments. Integrate reviewed work in `research/optimization-dependency`. The first documentation branch is `docs/dependency-design`.
+Keep two long-lived branches on the public fork. Sync `origin/main` from `upstream/main`. Maintain the design and integrate reviewed work in `research/optimization-dependency`. Use commits for document revisions and tags for significant experiments. A document version bump alone needs neither a branch nor a tag.
 
-### 5.2 Review cycle
+### 5.2 When to branch, merge and clean up
 
-Branch from the research branch as needed. Use `feat/h1-dependency-analysis`, `test/h2-explorer-replay`, `test/h3-dependency-benchmark` and `fix/<topic>`. Update the design and acceptance criteria first. Use English bracket tags such as `[Docs] [Workflows] Define dependency evaluation criteria`. Inspect staged files and push only the intended branch to `origin`. Review the diff, evidence and risks. Preserve a merge commit with `--no-ff`. Keep failed implementations out of the integration branch.
+| Change | Where to commit |
+|---|---|
+| Routine design edits, checklist updates and standalone experiment reports | Commit and push directly on the research branch. Skip per-revision `docs/*` branches. |
+| Small changes within a stage or documentation tied to code | Continue on the current feature branch so the code and documentation receive the same review. |
+| Independent feature or fix | Branch from the latest research commit when work begins, for example `feat/h1-dependency-analysis` or `fix/<topic>`. |
+| Experiment requiring isolation | Create `test/<topic>` only for independently evolving code or configuration. Reference the frozen H1 commit directly when H2 reuses it. |
+
+1. Check staged changes, design, checklist and evidence. Keep each commit focused. Use English bracket tags such as `[Docs] [Workflows] Define dependency evaluation criteria`. Push to the matching branch on `origin`.
+2. After review and applicable validation, merge with `--no-ff`. Push and verify the merge on the remote research branch. Preserve tested commits and outcomes for unsuccessful trials without merging failed implementations.
+3. Before cleanup, check that local and remote topic tips match, no open PR or worktree needs the branch, and the remote research branch contains the entire topic history. Keep divergent or unmerged work for review.
+4. Delete only the verified remote topic branch on the fork and its local counterpart. Use `git branch -d` locally. Preserve merge history and experiment tags. Leave upstream branches untouched.
 
 ### 5.3 Reproducibility
 
